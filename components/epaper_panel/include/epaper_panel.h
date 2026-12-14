@@ -53,6 +53,12 @@ public:
     esp_err_t Initialize();
     esp_err_t RefreshFull();
     esp_err_t RefreshFullBase();
+    // Full-screen redraw that skips the hardware/software reset and the black/white
+    // conditioning the mode-1 waveform performs while the controller is being brought
+    // up. Still seeds both RAM planes and drives the mode-1 waveform, so contrast stays
+    // at rail; on this panel the visible result is a single sweep instead of the
+    // multi-flash sequence a from-reset full refresh produces.
+    esp_err_t RefreshFullQuiet();
     // Full-screen redraw on the panel's fast OTP waveform: quicker than
     // RefreshFullBase, but clears accumulated ghosting less thoroughly.
     esp_err_t RefreshFastBase();
@@ -84,6 +90,7 @@ private:
     esp_err_t SetWindow(uint16_t x_start, uint16_t y_start, uint16_t x_end, uint16_t y_end);
     esp_err_t SetCursor(uint16_t x_start, uint16_t y_start);
     esp_err_t RefreshFullBaseInternal(bool fast);
+    esp_err_t DriveFullBase(bool reset_sequence, bool fast);
     esp_err_t InitFull(bool fast);
     esp_err_t InitPartial();
     esp_err_t DisplayFullBase();

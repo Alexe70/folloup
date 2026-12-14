@@ -55,9 +55,12 @@ struct LiveStatus {
 
 LiveStatus s_status = {};
 
+// Every screen update on this branch is user-driven (button press), so it goes out as a
+// quiet full refresh: full contrast, one sweep, no multi-flash reset sequence. There is
+// deliberately no timer/background repaint anywhere in this file -- see StatusTask.
 void RefreshDisplay(const char* source)
 {
-    (void)display_service::RequestChangedRegionRefresh(source);
+    (void)display_service::RequestFullQuietRefresh(source);
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +265,8 @@ void OnButtonEvent(const button_service::ButtonEventInfo& event, void*)
         RefreshDisplay("button click");
     } else if (event.event == button_service::ButtonEvent::kPressDown) {
         RefreshDisplay("button down");
+    } else if (event.event == button_service::ButtonEvent::kLongPressStart) {
+        RefreshDisplay("button hold");
     }
 }
 
@@ -308,7 +313,9 @@ void StatusTask(void*)
             s_status.accel_g = root - 1.0f;
         }
 
-        RefreshDisplay("status poll");
+        // No display refresh here on purpose: the status fields above are cached and
+        // only painted when a button event asks for a repaint. Polling still runs so the
+        // next button press shows fresh values.
         vTaskDelay(pdMS_TO_TICKS(kStatusPollMs));
     }
 }
@@ -351,8 +358,9 @@ void Run()
     ESP_ERROR_CHECK(display_service::Init());
     display_service::SetScreenRenderer(DrawStatusScreen, nullptr);
 
-    // First paint of the live status screen; the splash is already on the glass.
-    (void)display_service::RequestFullRefresh("initial status screen");
+    // First paint of the live status screen; the splash is already on the glass, so this
+    // is a quiet full refresh rather than another reset-driven flash.
+    (void)display_service::RequestFullQuietRefresh("initial status screen");
 
     xTaskCreatePinnedToCore(StatusTask, "app_status", 4096, nullptr, 4, nullptr, 1);
     ESP_LOGI(kTag, "Bring-up complete");

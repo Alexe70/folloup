@@ -200,6 +200,8 @@ const char* RefreshModeName(RefreshMode refresh_mode)
             return "fast";
         case RefreshMode::kFull:
             return "full";
+        case RefreshMode::kFullQuiet:
+            return "full-quiet";
         default:
             return "unknown";
     }
@@ -225,6 +227,8 @@ esp_err_t RefreshForMode(EpaperPanel& panel, RefreshMode refresh_mode)
     switch (refresh_mode) {
         case RefreshMode::kFull:
             return panel.RefreshFullBase();
+        case RefreshMode::kFullQuiet:
+            return panel.RefreshFullQuiet();
         case RefreshMode::kFast:
             return panel.RefreshFastBase();
         case RefreshMode::kPartial:
@@ -374,8 +378,14 @@ esp_err_t SleepPanelLocked(const char* reason)
 
 RefreshMode MergeRefreshMode(RefreshMode lhs, RefreshMode rhs)
 {
-    return lhs == RefreshMode::kFull || rhs == RefreshMode::kFull ? RefreshMode::kFull
-                                                                  : RefreshMode::kPartial;
+    // Escalate upwards: full beats full-quiet beats partial.
+    if (lhs == RefreshMode::kFull || rhs == RefreshMode::kFull) {
+        return RefreshMode::kFull;
+    }
+    if (lhs == RefreshMode::kFullQuiet || rhs == RefreshMode::kFullQuiet) {
+        return RefreshMode::kFullQuiet;
+    }
+    return RefreshMode::kPartial;
 }
 
 RefreshRequest MergeRefreshRequest(const RefreshRequest& lhs, const RefreshRequest& rhs)
@@ -384,7 +394,7 @@ RefreshRequest MergeRefreshRequest(const RefreshRequest& lhs, const RefreshReque
     merged.refresh_mode = MergeRefreshMode(lhs.refresh_mode, rhs.refresh_mode);
     // kScreen (always refresh) dominates kRegion (skip when unchanged); a full refresh
     // is always whole-screen.
-    merged.scope = merged.refresh_mode == RefreshMode::kFull ||
+    merged.scope = merged.refresh_mode != RefreshMode::kPartial ||
                            lhs.scope == RefreshScope::kScreen ||
                            rhs.scope == RefreshScope::kScreen
                        ? RefreshScope::kScreen
@@ -454,6 +464,11 @@ ScreenRenderer GetScreenRenderer()
 esp_err_t RequestFullRefresh(const char* source)
 {
     return RequestRefresh(RefreshRequest{.refresh_mode = RefreshMode::kFull}, source);
+}
+
+esp_err_t RequestFullQuietRefresh(const char* source)
+{
+    return RequestRefresh(RefreshRequest{.refresh_mode = RefreshMode::kFullQuiet}, source);
 }
 
 esp_err_t RequestFastRefresh(const char* source)
@@ -558,11 +573,13 @@ esp_err_t WakeDisplay()
         return ESP_OK;
     }
 
-    ESP_RETURN_ON_ERROR(RenderAndDriveLocked(RefreshRequest{.refresh_mode = RefreshMode::kFull}),
-                        kTag,
-                        "display wake refresh failed");
+    // The glass was powered down, so the controller has forgotten its waveform context;
+    // a quiet full still restores full contrast without the reset-driven flash cycle.
+    ESP_RETURN_ON_ERROR(
+        RenderAndDriveLocked(RefreshRequest{.refresh_mode = RefreshMode::kFullQuiet}), kTag,
+        "display wake refresh failed");
     s_display_sleeping = false;
-    ESP_LOGI(kTag, "Display woke with full refresh");
+    ESP_LOGI(kTag, "Display woke with quiet full refresh");
     return ESP_OK;
 }
 
@@ -573,11 +590,11 @@ esp_err_t RecoverAfterLightSleep()
     }
 
     std::lock_guard<std::mutex> lock(s_panel_mutex);
-    ESP_RETURN_ON_ERROR(RenderAndDriveLocked(RefreshRequest{.refresh_mode = RefreshMode::kFull}),
-                        kTag,
-                        "display light-sleep recovery refresh failed");
+    ESP_RETURN_ON_ERROR(
+        RenderAndDriveLocked(RefreshRequest{.refresh_mode = RefreshMode::kFullQuiet}), kTag,
+        "display light-sleep recovery refresh failed");
     s_display_sleeping = false;
-    ESP_LOGI(kTag, "Display recovered after light sleep with forced full refresh");
+    ESP_LOGI(kTag, "Display recovered after light sleep with quiet full refresh");
     return ESP_OK;
 }
 

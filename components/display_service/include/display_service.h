@@ -19,6 +19,9 @@ namespace display_service {
 
 enum class RefreshMode {
     kPartial,
+    // Full-screen refresh without the panel reset/conditioning sequence: full contrast,
+    // but a single sweep instead of the multi-flash the from-reset kFull produces.
+    kFullQuiet,
     // Full-screen redraw on the panel's fast OTF waveform. Noticeably quicker than kFull
     // but clears accumulated ghosting less thoroughly, so kFull remains the right choice
     // for periodic flushes and anything following a long partial run.
@@ -68,6 +71,7 @@ ScreenRenderer GetScreenRenderer();
 // Queue a render+drive. All of these are safe from any task and coalesce if the
 // display task is busy: the queue holds one slot.
 esp_err_t RequestFullRefresh(const char* source);
+esp_err_t RequestFullQuietRefresh(const char* source);
 esp_err_t RequestFastRefresh(const char* source);
 esp_err_t RequestPartialRefresh(const char* source);
 esp_err_t RequestChangedRegionRefresh(const char* source);

@@ -122,7 +122,8 @@ void RestoreAfterLightSleep()
         wifi_service::HasSavedCredentials() || wifi_service::IsAccessPointMode()) {
         wifi_service::RecoverAfterLightSleep();
     }
-    (void)display_service::RequestChangedRegionRefresh("wake from light sleep");
+    // The repaint is already done by RecoverAfterLightSleep(); no extra partial here, so
+    // a wake does not produce a second panel drive in a row.
 }
 
 esp_err_t EnterLightSleep()
@@ -163,8 +164,9 @@ device_sleep_service::Action HandleEvent(const device_sleep_service::Event& even
             (void)display_service::EnterDisplaySleep();
             return event.action;
         case device_sleep_service::Action::kWakeDisplay:
+            // WakeDisplay repaints the last rendered frame; the button event that caused
+            // the wake is handled separately and repaints again if it has new state.
             (void)display_service::WakeDisplay();
-            (void)display_service::RequestChangedRegionRefresh("wake display");
             return event.action;
         case device_sleep_service::Action::kEnterLightSleep:
             (void)EnterLightSleep();
