@@ -376,8 +376,12 @@ bool NotifyNoMotionStarted()
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         EnsureActivityTimestampLocked(now_us);
-        if (!s_initialized || !s_settings.enabled || s_stage != Stage::kAwake ||
-            s_inactivity_armed) {
+        if (!s_initialized || !s_settings.enabled || s_inactivity_armed) {
+            return false;
+        }
+        // Only an active (awake or display-sleeping) device counts down to light sleep;
+        // arming from kLightSleeping would restart the timer behind the wake.
+        if (s_stage != Stage::kAwake && s_stage != Stage::kDisplaySleeping) {
             return false;
         }
 

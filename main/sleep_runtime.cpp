@@ -23,11 +23,20 @@ namespace sleep_runtime {
 namespace {
 
 constexpr const char* kTag = "SleepRuntime";
+constexpr uint32_t kInactivitySleepTimeoutSeconds = 300;  // 5 minutes
 constexpr size_t kEventQueueDepth = 4;
 constexpr uint32_t kTaskStackWords = 4096;
 constexpr TickType_t kReleasePollDelay = pdMS_TO_TICKS(20);
 constexpr uint32_t kReleaseStableSamples = 10;
 constexpr uint32_t kReleaseMaxSamples = 250;
+
+// Every physical button is active-low to GND and is a light-sleep wake source.
+const gpio_num_t kButtonWakePins[] = {
+    WAVESHARE_BUTTON_ACTION_PIN,
+    WAVESHARE_BUTTON_UP_PIN,
+    WAVESHARE_BUTTON_FUNCTION_PIN,
+    WAVESHARE_BUTTON_DOWN_PIN,
+};
 
 QueueHandle_t s_event_queue = nullptr;
 TaskHandle_t s_task = nullptr;
@@ -52,28 +61,32 @@ device_sleep_service::BlockerReason QueryBlocker(void*)
     return device_sleep_service::BlockerReason::kNone;
 }
 
-esp_err_t ConfigureActionButtonInput(const char* context)
+esp_err_t ConfigureButtonInputs(const char* context)
 {
     gpio_config_t config = {};
-    config.pin_bit_mask = 1ULL << WAVESHARE_BUTTON_ACTION_PIN;
+    for (const gpio_num_t pin : kButtonWakePins) {
+        config.pin_bit_mask |= 1ULL << pin;
+    }
     config.mode = GPIO_MODE_INPUT;
     config.pull_up_en = GPIO_PULLUP_ENABLE;
     config.pull_down_en = GPIO_PULLDOWN_DISABLE;
     config.intr_type = GPIO_INTR_DISABLE;
     const esp_err_t err = gpio_config(&config);
     if (err != ESP_OK) {
-        ESP_LOGW(kTag, "ACTION input config failed (%s): %s", context, esp_err_to_name(err));
+        ESP_LOGW(kTag, "button input config failed (%s): %s", context, esp_err_to_name(err));
     }
     return err;
 }
 
 // No self-hold latch to preserve on this board -- the AXP2101 keeps the rails up.
-// Light sleep therefore only arms GPIO wake: ACTION button or PMIC power-key IRQ, both
-// active low, on the digital domain (not RTC ext1).
+// Light sleep therefore only arms GPIO wake: all four buttons and the PMIC power-key
+// IRQ, all active low, on the digital domain (not RTC ext1).
 esp_err_t ArmGpioWake()
 {
-    ESP_RETURN_ON_ERROR(gpio_wakeup_enable(WAVESHARE_BUTTON_ACTION_PIN, GPIO_INTR_LOW_LEVEL), kTag,
-                        "arm ACTION wake failed");
+    for (const gpio_num_t pin : kButtonWakePins) {
+        ESP_RETURN_ON_ERROR(gpio_wakeup_enable(pin, GPIO_INTR_LOW_LEVEL), kTag,
+                            "arm button wake failed on GPIO%d", static_cast<int>(pin));
+    }
     ESP_RETURN_ON_ERROR(gpio_wakeup_enable(WAVESHARE_PMIC_IRQ_PIN, GPIO_INTR_LOW_LEVEL), kTag,
                         "arm PMIC_IRQ wake failed");
     ESP_RETURN_ON_ERROR(esp_sleep_enable_gpio_wakeup(), kTag, "enable GPIO wake source failed");
@@ -83,17 +96,26 @@ esp_err_t ArmGpioWake()
 void DisarmGpioWake()
 {
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
-    gpio_wakeup_disable(WAVESHARE_BUTTON_ACTION_PIN);
+    for (const gpio_num_t pin : kButtonWakePins) {
+        gpio_wakeup_disable(pin);
+    }
     gpio_wakeup_disable(WAVESHARE_PMIC_IRQ_PIN);
 }
 
 // A press that triggered light-sleep entry must be released first, otherwise the armed
 // low level would fire immediately and the device would never actually idle.
-esp_err_t WaitForActionReleased()
+esp_err_t WaitForButtonsReleased()
 {
     uint32_t stable_high = 0;
     for (uint32_t sample = 0; sample < kReleaseMaxSamples; ++sample) {
-        if (gpio_get_level(WAVESHARE_BUTTON_ACTION_PIN) == 1) {
+        bool any_pressed = false;
+        for (const gpio_num_t pin : kButtonWakePins) {
+            if (gpio_get_level(pin) == 0) {
+                any_pressed = true;
+                break;
+            }
+        }
+        if (!any_pressed) {
             if (++stable_high >= kReleaseStableSamples) {
                 return ESP_OK;
             }
@@ -102,7 +124,7 @@ esp_err_t WaitForActionReleased()
         }
         vTaskDelay(kReleasePollDelay);
     }
-    ESP_LOGW(kTag, "ACTION stayed pressed; light sleep not armed");
+    ESP_LOGW(kTag, "button stayed pressed; light sleep not armed");
     return ESP_ERR_TIMEOUT;
 }
 
@@ -128,8 +150,8 @@ void RestoreAfterLightSleep()
 
 esp_err_t EnterLightSleep()
 {
-    ESP_RETURN_ON_ERROR(ConfigureActionButtonInput("light sleep entry"), kTag, "input config");
-    ESP_RETURN_ON_ERROR(WaitForActionReleased(), kTag, "ACTION release wait");
+    ESP_RETURN_ON_ERROR(ConfigureButtonInputs("light sleep entry"), kTag, "input config");
+    ESP_RETURN_ON_ERROR(WaitForButtonsReleased(), kTag, "button release wait");
     ESP_RETURN_ON_ERROR(ArmGpioWake(), kTag, "arm GPIO wake");
     ESP_RETURN_ON_ERROR(display_service::EnterLightSleep(), kTag, "display light sleep");
 
@@ -141,18 +163,24 @@ esp_err_t EnterLightSleep()
     const esp_err_t sleep_err = esp_light_sleep_start();
 
     DisarmGpioWake();
-    (void)ConfigureActionButtonInput("post light sleep");
-    const bool action_held = gpio_get_level(WAVESHARE_BUTTON_ACTION_PIN) == 0;
+    (void)ConfigureButtonInputs("post light sleep");
+    bool wake_button_held = false;
+    for (const gpio_num_t pin : kButtonWakePins) {
+        if (gpio_get_level(pin) == 0) {
+            wake_button_held = true;
+            break;
+        }
+    }
 
     // Commit the stage transition before buttons go live, so the held wake press cannot
     // queue a second kWakeFromLightSleep and run the restore twice.
     (void)device_sleep_service::NotifyLightSleepWake(
         device_sleep_service::TransitionReason::kInteraction);
-    s_wake_gesture_active.store(action_held, std::memory_order_relaxed);
+    s_wake_gesture_active.store(wake_button_held, std::memory_order_relaxed);
     (void)button_service::Resume();
 
-    ESP_LOGI(kTag, "Light sleep returned: err=%s action_held=%d", esp_err_to_name(sleep_err),
-             action_held ? 1 : 0);
+    ESP_LOGI(kTag, "Light sleep returned: err=%s wake_button_held=%d", esp_err_to_name(sleep_err),
+             wake_button_held ? 1 : 0);
     RestoreAfterLightSleep();
     return sleep_err;
 }
@@ -229,8 +257,10 @@ esp_err_t Init()
 
     device_sleep_service::Settings settings = {};
     settings.enabled = true;
+    // Display sleeps after 2 minutes of inactivity, the chip enters light sleep
+    // after 5 minutes. Wake sources: any button (see ArmGpioWake) or PMIC IRQ.
     settings.display_sleep_timeout_seconds = 120;
-    settings.light_sleep_timeout_seconds = 900;
+    settings.light_sleep_timeout_seconds = kInactivitySleepTimeoutSeconds;
     settings.motion_wake_enabled = true;
     settings.interaction_wake_enabled = true;
     return device_sleep_service::ApplySettings(settings);

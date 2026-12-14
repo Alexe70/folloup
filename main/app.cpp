@@ -4,7 +4,6 @@
 
 #include "app.h"
 #include "button_service.h"
-#include "shtc3_service.h"
 #include "device_sleep_service.h"
 #include "display_service.h"
 #include "esp_err.h"
@@ -51,9 +50,6 @@ struct LiveStatus {
     float accel_g = 0.0f;
     int button_events = 0;
     char last_button[48] = {};
-    float shtc3_temp_c = 0.0f;
-    float shtc3_rh_pct = 0.0f;
-    bool shtc3_valid = false;
     imu_service::ImuSample imu = {};
 };
 
@@ -274,10 +270,7 @@ void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*)
     DrawText(framebuffer, 24, y, line);
 
     y += kLineHeight;
-    std::snprintf(line, sizeof(line), "BATT %.1fC  ENV %.1fC %.0f%%",
-                  static_cast<double>(s.temp_c),
-                  static_cast<double>(s.shtc3_temp_c),
-                  static_cast<double>(s.shtc3_rh_pct));
+    std::snprintf(line, sizeof(line), "BATT %.1fC", static_cast<double>(s.temp_c));
     DrawText(framebuffer, 24, y, line);
 
     y += kLineHeight;
@@ -317,10 +310,15 @@ void OnButtonEvent(const button_service::ButtonEventInfo& event, void*)
                   button_index >= 0 && button_index < 4 ? kButtonNames[button_index] : "?",
                   event_index >= 0 && event_index < 7 ? kEventNames[event_index] : "?");
 
-    // Any press counts as user activity for the sleep service
+    // Any press counts as user activity for the sleep service and (re)starts the
+    // inactivity countdown: NotifyUserActivity disarms it, so re-arm right after.
     if (event.event == button_service::ButtonEvent::kPressDown ||
-        event.event == button_service::ButtonEvent::kPressUp) {
+        event.event == button_service::ButtonEvent::kPressUp ||
+        event.event == button_service::ButtonEvent::kSingleClick ||
+        event.event == button_service::ButtonEvent::kDoubleClick ||
+        event.event == button_service::ButtonEvent::kLongPressStart) {
         device_sleep_service::NotifyUserActivity(device_sleep_service::ActivitySource::kInteraction);
+        device_sleep_service::NotifyNoMotionStarted();
     }
     if (sleep_runtime::IsWakeGestureActive()) {
         sleep_runtime::NotifyWakeGestureButtonEvent();
@@ -407,17 +405,6 @@ void StatusTask(void*)
         s_status.wifi_connected = wifi.connected;
         s_status.wifi_rssi = wifi.rssi;
 
-        {
-            float sht = 0.0f, rh = 0.0f;
-            if (shtc3_read_temperature_humidity(&sht, &rh) == ESP_OK) {
-                s_status.shtc3_temp_c = sht;
-                s_status.shtc3_rh_pct = rh;
-                s_status.shtc3_valid = true;
-            } else {
-                s_status.shtc3_valid = false;
-            }
-        }
-
         imu_service::ImuSample imu = {};
         if (imu_service::ReadSample(&imu) == ESP_OK) {
             s_status.imu = imu;
@@ -442,7 +429,6 @@ esp_err_t InitHardware()
     wifi_service::Init();
     storage_service::Init();
     imu_service::Init();
-    shtc3_init();
     timezone_service::Init();
 
     ESP_RETURN_ON_ERROR(button_service::Init(), kTag, "button init failed");
@@ -478,6 +464,10 @@ void Run()
     // new frame on the glass without a second flash sequence.
     s_partial_count = 0;
     (void)display_service::RequestPartialRefresh("initial status screen");
+
+    // Boot counts as user activity: arm the 5-minute inactivity countdown so the
+    // device sleeps even if nobody touches it after power-up.
+    device_sleep_service::NotifyNoMotionStarted();
 
     xTaskCreatePinnedToCore(StatusTask, "app_status", 4096, nullptr, 4, nullptr, 1);
     ESP_LOGI(kTag, "Bring-up complete");
