@@ -148,6 +148,30 @@ void Es8311Codec::UpdateDeviceState() {
     UpdatePaState();
 }
 
+namespace {
+
+// Sets `bclk_div` only when the running ESP-IDF exposes it. Both overloads take a deduced
+// (templated) first parameter, so the ellipsis one stays out of an uninvolved call and does
+// not trigger -Wunused-parameter when the member is absent. A C++20 requires-expression is
+// not available under IDF's gnu++17.
+template <typename ClkCfg>
+auto ApplyOptionalBclkDivImpl(ClkCfg* cfg, int value, int)
+    -> decltype(cfg->bclk_div = value, void())
+{
+    cfg->bclk_div = static_cast<uint32_t>(value);
+}
+
+template <typename ClkCfg>
+void ApplyOptionalBclkDivImpl(ClkCfg*, int, long) {}
+
+template <typename ClkCfg>
+void ApplyOptionalBclkDiv(ClkCfg* cfg, int value)
+{
+    ApplyOptionalBclkDivImpl(cfg, value, 0);
+}
+
+}  // namespace
+
 void Es8311Codec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws,
                                             gpio_num_t dout, gpio_num_t din) {
     assert(input_sample_rate_ == output_sample_rate_);
@@ -161,11 +185,16 @@ void Es8311Codec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_nu
         .auto_clear_before_cb = false,
         .allow_pd = false,
         .intr_priority = 0,
-#if defined(I2S_DESTINATION_DMA)
-        .tx_destination = I2S_DESTINATION_DMA,
-        .rx_destination = I2S_DESTINATION_DMA,
-#endif
+        // NOTE: on some ESP-IDF builds i2s_chan_config_t carries trailing members
+        // (tx_destination / rx_destination). A designated initializer omitting them trips
+        // -Werror=missing-field-initializers, and naming them trips an unknown-member error
+        // on builds without them. Assign them with #if-guarded statements after the
+        // initializer instead of touching the initializer at all.
     };
+#if defined(I2S_DESTINATION_DMA)
+    chan_cfg.tx_destination = I2S_DESTINATION_DMA;
+    chan_cfg.rx_destination = I2S_DESTINATION_DMA;
+#endif
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle_, &rx_handle_));
 
     i2s_std_config_t std_cfg = {
@@ -209,6 +238,12 @@ void Es8311Codec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_nu
             }
         }
     };
+
+    // NOTE: some ESP-IDF builds add i2s_std_clk_config_t::bclk_div. It cannot be named in the
+    // initializer (unknown member elsewhere) nor assigned (same, or an unused-lambda warning
+    // with -Werror). Resolve the member through a SFINAE helper instead: it is set to 8 where
+    // it exists and the call is a no-op where it does not.
+    ApplyOptionalBclkDiv(&std_cfg.clk_cfg, 8);
 
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle_, &std_cfg));
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
