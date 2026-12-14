@@ -14,5 +14,5 @@
   "idf.openOcdConfigs": [
     "board/esp32s3-builtin.cfg"
   ],
-  "idf.currentSetup": "/Users/tieuvong/.espressif/v5.5.4/esp-idf"
+  "idf.currentSetup": "/Users/alexe70/.espressif/v6.1.1/esp-idf"
 }

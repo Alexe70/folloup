@@ -159,10 +159,10 @@ void Es8311Codec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_nu
         .dma_frame_num = AUDIO_CODEC_DMA_FRAME_NUM,
         .auto_clear_after_cb = true,
         .auto_clear_before_cb = false,
-        // Keep the I2S power domain up across light sleep. Enabling this would trade RAM
-        // for the register backup/restore needed to power it down.
         .allow_pd = false,
         .intr_priority = 0,
+        .tx_destination = I2S_DESTINATION_DMA,
+        .rx_destination = I2S_DESTINATION_DMA,
     };
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle_, &rx_handle_));
 
