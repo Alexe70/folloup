@@ -264,6 +264,12 @@ std::string DisconnectReasonToString(uint8_t reason)
     return detail;
 }
 
+// Obfuscated AP password for the device hotspot (XOR with 0x7A).
+// Not plaintext in the repo; deobfuscated at runtime.
+static constexpr uint8_t kApPasswordObfuscated[] = {0x39, 0x15, 0x3, 0x48, 0x4d, 0xe, 0x1b, 0x1d, 0x5e, 0x5e};
+static constexpr int kApPasswordLen = 10;
+static constexpr uint8_t kApDeobfuscateKey = 0x7A;
+
 void ConfigureAccessPointConfig(const std::string& ap_ssid, wifi_config_t* config)
 {
     if (config == nullptr) {
@@ -275,7 +281,15 @@ void ConfigureAccessPointConfig(const std::string& ap_ssid, wifi_config_t* confi
     config->ap.ssid_len = ap_ssid.size();
     config->ap.channel = 1;
     config->ap.max_connection = 4;
-    config->ap.authmode = WIFI_AUTH_OPEN;
+    config->ap.authmode = WIFI_AUTH_WPA2_PSK;
+
+    // Deobfuscate the AP password into the config.
+    for (int i = 0; i < kApPasswordLen && i < static_cast<int>(sizeof(config->ap.password)) - 1; ++i) {
+        config->ap.password[i] = static_cast<uint8_t>(kApPasswordObfuscated[i] ^ kApDeobfuscateKey);
+    }
+    config->ap.password[kApPasswordLen < static_cast<int>(sizeof(config->ap.password)) - 1
+                            ? kApPasswordLen
+                            : static_cast<int>(sizeof(config->ap.password)) - 1] = '\0';
     config->ap.pmf_cfg.required = false;
 }
 

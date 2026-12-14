@@ -59,6 +59,15 @@ struct LiveStatus {
 
 LiveStatus s_status = {};
 
+// Screen navigation state for the device UI.
+enum class Screen { kStatus, kWifiMenu };
+Screen s_current_screen = Screen::kStatus;
+int s_menu_selection = 0;  // 0 = Wi-Fi toggle, 1 = AP toggle
+
+void DrawWifiMenuScreen(uint8_t* fb, int w, int h, void*);
+void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*);
+void SwitchToScreen(Screen screen);
+
 int s_partial_count = 0;
 
 // After this many partial refreshes, force a standard full refresh to clear ghosting.
@@ -200,6 +209,46 @@ void DrawGlyph(uint8_t* fb, int x, int y, char c, int scale)
     }
 }
 
+void DrawWifiMenuScreen(uint8_t* framebuffer, int width, int height, void*)
+{
+    std::memset(framebuffer, 0xFF, static_cast<size_t>(width) * height / 8);
+
+    const wifi_service::UiState wifi = wifi_service::GetUiState();
+    char line[96];
+    int y = 24;
+
+    DrawText(framebuffer, 24, y, "Wi-Fi", 3);
+    y += 44;
+
+    // Wi-Fi toggle
+    std::snprintf(line, sizeof(line), "%s  Wi-Fi %s",
+                  s_menu_selection == 0 ? ">" : " ",
+                  wifi.wifi_enabled ? "ON" : "OFF");
+    DrawText(framebuffer, 24, y, line);
+    y += kLineHeight;
+
+    // AP toggle
+    std::snprintf(line, sizeof(line), "%s  AP %s (\"%s\")",
+                  s_menu_selection == 1 ? ">" : " ",
+                  wifi.access_point_mode ? "ON" : "OFF",
+                  wifi.ap_ssid.c_str());
+    DrawText(framebuffer, 24, y, line);
+    y += kLineHeight;
+
+    y += 12;
+    DrawText(framebuffer, 24, y, "UP/DOWN:select, ACTION:toggle", 1);
+    y += kLineHeight;
+    DrawText(framebuffer, 24, y, "Any other: back", 1);
+}
+
+void SwitchToScreen(Screen screen)
+{
+    s_current_screen = screen;
+    s_menu_selection = 0;
+    display_service::SetScreenRenderer(
+        screen == Screen::kWifiMenu ? DrawWifiMenuScreen : DrawStatusScreen, nullptr);
+}
+
 void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*)
 {
     // Clear to white. The native buffer is 1 bits per pixel, set = white.
@@ -268,21 +317,60 @@ void OnButtonEvent(const button_service::ButtonEventInfo& event, void*)
                   button_index >= 0 && button_index < 4 ? kButtonNames[button_index] : "?",
                   event_index >= 0 && event_index < 7 ? kEventNames[event_index] : "?");
 
-    // Any press counts as user activity for the sleep service, and only a
-    // classified click drives feedback so a hold does not buzz on every repeat.
+    // Any press counts as user activity for the sleep service
     if (event.event == button_service::ButtonEvent::kPressDown ||
         event.event == button_service::ButtonEvent::kPressUp) {
         device_sleep_service::NotifyUserActivity(device_sleep_service::ActivitySource::kInteraction);
     }
     if (sleep_runtime::IsWakeGestureActive()) {
-        // The press that woke the device belongs to the wake gesture.
         sleep_runtime::NotifyWakeGestureButtonEvent();
         return;
     }
-    if (event.event == button_service::ButtonEvent::kSingleClick) {
-        ++s_status.button_events;
-        RefreshDisplay("button click");
+    if (event.event != button_service::ButtonEvent::kSingleClick) {
+        return;
     }
+    ++s_status.button_events;
+
+    if (s_current_screen == Screen::kStatus) {
+        // On the status screen: ACTION enters the Wi-Fi menu.
+        if (event.button == button_service::ButtonId::kAction) {
+            SwitchToScreen(Screen::kWifiMenu);
+            return RefreshDisplay("wifi menu");
+        }
+        RefreshDisplay("button click");
+        return;
+    }
+
+    if (s_current_screen == Screen::kWifiMenu) {
+        // Wi-Fi menu navigation
+        if (event.button == button_service::ButtonId::kUp) {
+            s_menu_selection = (s_menu_selection > 0) ? s_menu_selection - 1 : 1;
+            return RefreshDisplay("menu up");
+        }
+        if (event.button == button_service::ButtonId::kDown) {
+            s_menu_selection = (s_menu_selection < 1) ? s_menu_selection + 1 : 0;
+            return RefreshDisplay("menu down");
+        }
+        if (event.button == button_service::ButtonId::kAction) {
+            if (s_menu_selection == 0) {
+                const bool was = wifi_service::GetUiState().wifi_enabled;
+                wifi_service::SetWifiEnabled(!was);
+                ESP_LOGI(kTag, "Wi-Fi toggled %s", !was ? "ON" : "OFF");
+            } else if (s_menu_selection == 1) {
+                const bool was = wifi_service::GetUiState().access_point_mode;
+
+                wifi_service::SetAccessPointEnabled(!was);
+                ESP_LOGI(kTag, "AP toggled %s", !was ? "ON" : "OFF");
+            }
+            return RefreshDisplay("menu toggle");
+        }
+
+        // Any other button: back to status screen
+        SwitchToScreen(Screen::kStatus);
+        return RefreshDisplay("back to status");
+    }
+
+    RefreshDisplay("button click");
 }
 
 void StatusTask(void*)
