@@ -18,6 +18,7 @@
 #include "rtc_time.h"
 #include "wifi_service.h"
 #include "sd_card.h"
+#include "sleep_runtime.h"
 #include "storage_service.h"
 #include "system_sound_service.h"
 #include "timezone_service.h"
@@ -250,6 +251,11 @@ void OnButtonEvent(const button_service::ButtonEventInfo& event, void*)
         event.event == button_service::ButtonEvent::kPressUp) {
         device_sleep_service::NotifyUserActivity(device_sleep_service::ActivitySource::kInteraction);
     }
+    if (sleep_runtime::IsWakeGestureActive()) {
+        // The press that woke the device belongs to the wake gesture.
+        sleep_runtime::NotifyWakeGestureButtonEvent();
+        return;
+    }
     if (event.event == button_service::ButtonEvent::kSingleClick) {
         ++s_status.button_events;
         SystemSoundService::GetInstance().PlayCue(SoundCue::kButtonActivate);
@@ -307,14 +313,6 @@ void StatusTask(void*)
     }
 }
 
-void OnSleepEvent(const device_sleep_service::Event& event, void*)
-{
-    ESP_LOGI(kTag, "sleep: %s -> %s (now %s)",
-             device_sleep_service::ActionName(event.action),
-             device_sleep_service::TransitionReasonName(event.reason),
-             device_sleep_service::StageName(event.snapshot.runtime.stage));
-}
-
 esp_err_t InitHardware()
 {
     ESP_RETURN_ON_ERROR(waveshare_board::EnablePowerHold(), kTag, "power hold failed");
@@ -336,15 +334,7 @@ esp_err_t InitHardware()
         ESP_LOGW(kTag, "audio codec unavailable; sound cues disabled");
     }
 
-    device_sleep_service::Settings sleep_settings = {};
-    sleep_settings.enabled = true;
-    sleep_settings.display_sleep_timeout_seconds = 180;
-    sleep_settings.light_sleep_timeout_seconds = 1800;
-    sleep_settings.motion_wake_enabled = true;
-    sleep_settings.interaction_wake_enabled = true;
-    device_sleep_service::SetEventHandler(OnSleepEvent, nullptr);
-    device_sleep_service::Init();
-    device_sleep_service::ApplySettings(sleep_settings);
+    ESP_RETURN_ON_ERROR(sleep_runtime::Init(), kTag, "sleep runtime init failed");
 
     return ESP_OK;
 }
@@ -360,6 +350,9 @@ void Run()
 
     ESP_ERROR_CHECK(display_service::Init());
     display_service::SetScreenRenderer(DrawStatusScreen, nullptr);
+
+    // First paint of the live status screen; the splash is already on the glass.
+    (void)display_service::RequestFullRefresh("initial status screen");
 
     xTaskCreatePinnedToCore(StatusTask, "app_status", 4096, nullptr, 4, nullptr, 1);
     ESP_LOGI(kTag, "Bring-up complete");

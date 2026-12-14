@@ -1,6 +1,7 @@
 idf_component_register(
-    SRCS "main.cpp" "app.cpp"
-    INCLUDE_DIRS "."
+    SRCS "main.cpp" "app.cpp" "sleep_runtime.cpp"
+    PRIV_REQUIRES esp_driver_gpio esp_hw_support
+    INCLUDE_DIRS "." "include"
     REQUIRES
         axp2101
         board

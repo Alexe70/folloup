@@ -52,6 +52,9 @@ idf.py -p /dev/ttyACM0 flash monitor
 - initializes board, power, Wi-Fi, storage, IMU, timezone/RTC, buttons, sound, sleep manager, then `display_service`;
 - registers `DrawStatusScreen` as the `ScreenRenderer` (portrait text page with battery, clock, temperature, SD, Wi-Fi, button events);
 - a 2 s poll task refreshes the status page with region-diff partial refreshes;
+- `main/sleep_runtime.cpp` is the glue between `device_sleep_service` and the hardware: it
+  renders the sleep policy into real actions (display sleep/wake, `esp_light_sleep_start`),
+  arms GPIO wake on ACTION + PMIC IRQ, then restores display, SD and Wi-Fi after wake;
 - button clicks play a cue and repaint; any press notifies the sleep manager.
 
 To build real screens, implement a renderer and call `display_service::SetScreenRenderer()`.
