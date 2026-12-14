@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_system.h"
+#include "esp_pm.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "imu_service.h"
@@ -420,6 +421,28 @@ void StatusTask(void*)
     }
 }
 
+// DFS + automatic light sleep. min_freq is the XTAL frequency (40 MHz on S3): the CPU
+// drops there whenever no PM lock is held, and tickless idle parks the chip between
+// timer ticks. max_freq stays 240 MHz so panel refreshes and Wi-Fi bursts are not
+// slowed down. light_sleep_enable is what makes the idle loop enter automatic sleep;
+// the explicit 5-minute schedule in sleep_runtime still governs the deep idle state.
+esp_err_t InitPowerManagement()
+{
+    esp_pm_config_t pm_config = {};
+    pm_config.max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+    pm_config.min_freq_mhz = 40;  // XTAL
+    pm_config.light_sleep_enable = true;
+
+    const esp_err_t err = esp_pm_configure(&pm_config);
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "esp_pm_configure failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGI(kTag, "Power management: CPU %d..%d MHz, tickless idle",
+             pm_config.min_freq_mhz, pm_config.max_freq_mhz);
+    return ESP_OK;
+}
+
 esp_err_t InitHardware()
 {
     ESP_RETURN_ON_ERROR(waveshare_board::EnablePowerHold(), kTag, "power hold failed");
@@ -444,6 +467,7 @@ esp_err_t InitHardware()
     }
 
     ESP_RETURN_ON_ERROR(sleep_runtime::Init(), kTag, "sleep runtime init failed");
+    (void)InitPowerManagement();
 
     return ESP_OK;
 }

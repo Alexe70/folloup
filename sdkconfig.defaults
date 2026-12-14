@@ -24,6 +24,14 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 
+# Power management: DFS (CPU frequency scaling) + automatic light sleep (tickless idle).
+# Without this the CPU sits at 240 MHz whenever any task is runnable, even when idle.
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_PM_DFS_INIT_AUTO=n
+# Keep PM from choking: PSRAM halves refresh in light sleep.
+CONFIG_PM_SLP_SPIRAM_HALFSLEEP_ENABLED=y
+
 # Audio: ES8311 codec over the esp_codec_dev / esp_audio_codec managed components.
 CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE=n
 
