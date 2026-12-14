@@ -13,6 +13,7 @@ idf_component_register(
         power_service
         sd_card
         storage_service
+        shtc3_service
         system_sound_service
         task_config
         timezone_service

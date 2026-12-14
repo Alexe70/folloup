@@ -4,6 +4,7 @@
 
 #include "app.h"
 #include "button_service.h"
+#include "shtc3_service.h"
 #include "device_sleep_service.h"
 #include "display_service.h"
 #include "esp_err.h"
@@ -27,12 +28,7 @@ namespace {
 
 constexpr const char* kTag = "App";
 constexpr int kStatusPollMs = 2000;
-// A full (multi-flash, ~3 s) refresh is hard on the eyes, so it is not tied to input:
-// button presses only drive a partial (no-flash) update of the changed pixels. The
-// full waveform runs on this wall-clock cadence to clear accumulated ghosting, which
-// is also what the panel needs after a run of partials (the driver flushes itself
-// after kMaxPartialRefreshesBeforeFlush partials, this is the time-based counterpart).
-constexpr int64_t kFullRefreshIntervalMs = 15 * 60 * 1000;
+
 
 // ---------------------------------------------------------------------------
 // Live status pulled from the hardware services. Updated by the status task,
@@ -55,18 +51,30 @@ struct LiveStatus {
     float accel_g = 0.0f;
     int button_events = 0;
     char last_button[48] = {};
+    float shtc3_temp_c = 0.0f;
+    float shtc3_rh_pct = 0.0f;
+    bool shtc3_valid = false;
     imu_service::ImuSample imu = {};
 };
 
 LiveStatus s_status = {};
 
-int64_t s_last_full_refresh_ms = 0;
+int s_partial_count = 0;
 
-// Button-driven update: partial refresh of the changed pixels. Fast (a few hundred ms)
-// and completely flash-free. Does not reset the full-refresh cadence.
+// After this many partial refreshes, force a standard full refresh to clear ghosting.
+static constexpr int kPartialCountToFull = 20;
+
+// Button-driven update: mostly partial, but every kPartialCountToFull-th press drives
+// a standard full refresh (multi-flash, clears ghosting completely).
 void RefreshDisplay(const char* source)
 {
-    (void)display_service::RequestPartialRefresh(source);
+    if (++s_partial_count >= kPartialCountToFull) {
+        s_partial_count = 0;
+        ESP_LOGI(kTag, "Full refresh after %d partials", kPartialCountToFull);
+        (void)display_service::RequestFullRefresh("partial threshold");
+    } else {
+        (void)display_service::RequestPartialRefresh(source);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -217,8 +225,14 @@ void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*)
     DrawText(framebuffer, 24, y, line);
 
     y += kLineHeight;
-    std::snprintf(line, sizeof(line), "TEMP %.1fC  ACCEL %.2fG", static_cast<double>(s.temp_c),
-                  static_cast<double>(s.accel_g));
+    std::snprintf(line, sizeof(line), "BATT %.1fC  ENV %.1fC %.0f%%",
+                  static_cast<double>(s.temp_c),
+                  static_cast<double>(s.shtc3_temp_c),
+                  static_cast<double>(s.shtc3_rh_pct));
+    DrawText(framebuffer, 24, y, line);
+
+    y += kLineHeight;
+    std::snprintf(line, sizeof(line), "ACCEL %.2fG", static_cast<double>(s.accel_g));
     DrawText(framebuffer, 24, y, line);
 
     y += kLineHeight;
@@ -305,6 +319,17 @@ void StatusTask(void*)
         s_status.wifi_connected = wifi.connected;
         s_status.wifi_rssi = wifi.rssi;
 
+        {
+            float sht = 0.0f, rh = 0.0f;
+            if (shtc3_read_temperature_humidity(&sht, &rh) == ESP_OK) {
+                s_status.shtc3_temp_c = sht;
+                s_status.shtc3_rh_pct = rh;
+                s_status.shtc3_valid = true;
+            } else {
+                s_status.shtc3_valid = false;
+            }
+        }
+
         imu_service::ImuSample imu = {};
         if (imu_service::ReadSample(&imu) == ESP_OK) {
             s_status.imu = imu;
@@ -314,19 +339,8 @@ void StatusTask(void*)
             s_status.accel_g = root - 1.0f;
         }
 
-        // Background repaint is only the scheduled full refresh (clears ghosting, a few
-        // seconds of flashing). Partial repaints stay user-driven so the glass is quiet
-        // between presses.
-        const int64_t now_ms = esp_log_timestamp();
-        if (s_last_full_refresh_ms == 0) {
-            s_last_full_refresh_ms = now_ms;
-        } else if (now_ms - s_last_full_refresh_ms >= kFullRefreshIntervalMs) {
-            s_last_full_refresh_ms = now_ms;
-            ESP_LOGI(kTag, "Scheduled fast full refresh (interval %lld ms)",
-                     static_cast<long long>(kFullRefreshIntervalMs));
-            (void)display_service::RequestFastRefresh("full refresh interval");
-        }
-
+        // No background refresh: partial is tied to buttons, full triggers via
+        // partial-count threshold (kPartialCountToFull flushes ghosting).
         vTaskDelay(pdMS_TO_TICKS(kStatusPollMs));
     }
 }
@@ -340,6 +354,7 @@ esp_err_t InitHardware()
     wifi_service::Init();
     storage_service::Init();
     imu_service::Init();
+    shtc3_init();
     timezone_service::Init();
 
     ESP_RETURN_ON_ERROR(button_service::Init(), kTag, "button init failed");
@@ -373,7 +388,7 @@ void Run()
 
     // First paint of the live status screen after the splash: a partial update puts the
     // new frame on the glass without a second flash sequence.
-    s_last_full_refresh_ms = esp_log_timestamp();
+    s_partial_count = 0;
     (void)display_service::RequestPartialRefresh("initial status screen");
 
     xTaskCreatePinnedToCore(StatusTask, "app_status", 4096, nullptr, 4, nullptr, 1);
