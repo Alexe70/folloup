@@ -1,3 +1,5 @@
+#include <inttypes.h>
+
 #include "xpowers_axp2101_driver.h"
 
 #include <esp_check.h>
@@ -2501,7 +2503,7 @@ bool Axp2101Driver::setInterruptImpl(uint32_t opts, bool enable)
     {
         int res = 0;
         uint8_t data = 0, value = 0;
-        log_d("%s - HEX:0x%x \n", enable ? "ENABLE" : "DISABLE", opts);
+        log_d("%s - HEX:0x%" PRIx32 " \n", enable ? "ENABLE" : "DISABLE", opts);
         if (opts & 0x0000FF) {
             value = opts & 0xFF;
             // log_d("Write INT0: %x\n", value);

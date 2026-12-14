@@ -161,8 +161,10 @@ void Es8311Codec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_nu
         .auto_clear_before_cb = false,
         .allow_pd = false,
         .intr_priority = 0,
+#if defined(I2S_DESTINATION_DMA)
         .tx_destination = I2S_DESTINATION_DMA,
         .rx_destination = I2S_DESTINATION_DMA,
+#endif
     };
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle_, &rx_handle_));
 
@@ -177,8 +179,6 @@ void Es8311Codec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_nu
             .ext_clk_freq_hz = 0,
 #endif
             .mclk_multiple = I2S_MCLK_MULTIPLE_256,
-            // IDF's default. Only takes effect in slave role; this channel is master.
-            .bclk_div = 8,
         },
         .slot_cfg = {
             .data_bit_width = I2S_DATA_BIT_WIDTH_16BIT,
