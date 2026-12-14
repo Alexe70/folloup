@@ -77,15 +77,7 @@ esp_err_t EpaperPanel::InitFull(bool fast)
     ESP_RETURN_ON_ERROR(ReadBusy(), kTag, "busy wait before software reset failed");
     ESP_RETURN_ON_ERROR(SendCommand(0x12), kTag, "software reset command failed");
     ESP_RETURN_ON_ERROR(ReadBusy(), kTag, "busy wait after software reset failed");
-    return DriveFullBase(true, fast);
-}
 
-// Register setup + waveform selection shared by the from-reset full refresh and the quiet
-// variant. `reset_sequence` gates the (already executed) hardware/software reset and the
-// booster re-programming that only makes sense right after it; `fast` selects the fast OTP
-// waveform the kFast path uses.
-esp_err_t EpaperPanel::DriveFullBase(bool reset_sequence, bool fast)
-{
     const uint8_t booster_soft_start[] = {0xAE, 0xC7, 0xC3, 0xC0, 0x80};
     const uint8_t driver_output[] = {
         static_cast<uint8_t>((height_ - 1) & 0xFF),
@@ -100,11 +92,8 @@ esp_err_t EpaperPanel::DriveFullBase(bool reset_sequence, bool fast)
     const uint16_t full_y_start = static_cast<uint16_t>(height_ - 1);
     const uint16_t full_y_end = 0;
 
-    if (reset_sequence) {
-        ESP_RETURN_ON_ERROR(
-            SendCommandWithData(0x0C, booster_soft_start, sizeof(booster_soft_start)), kTag,
-            "booster soft-start failed");
-    }
+    ESP_RETURN_ON_ERROR(SendCommandWithData(0x0C, booster_soft_start, sizeof(booster_soft_start)),
+                        kTag, "booster soft-start failed");
     ESP_RETURN_ON_ERROR(SendCommandWithData(0x01, driver_output, sizeof(driver_output)),
                         kTag, "driver output failed");
     ESP_RETURN_ON_ERROR(SendCommandWithData(0x11, data_entry_mode, sizeof(data_entry_mode)),
@@ -117,8 +106,8 @@ esp_err_t EpaperPanel::DriveFullBase(bool reset_sequence, bool fast)
                         kTag, "temperature selection failed");
     if (fast) {
         // Force the temperature register instead of reading the sensor, which selects the
-        // panel's fast OTP waveform. Paired with kDisplayUpdateCtrl2Fast, whose missing
-        // "load temperature" bit is what leaves this forced value in effect.
+        // panel's fast OTP waveform (Waveshare EPD_3IN97_Init_Fast: 0x1A = 0x6A, paired with
+        // the 0xD7 activation whose missing "load temperature" bit keeps this value).
         ESP_RETURN_ON_ERROR(
             SendCommandWithData(0x1A, kFastWaveformTemperature, sizeof(kFastWaveformTemperature)),
             kTag, "fast waveform selection failed");
@@ -228,34 +217,6 @@ esp_err_t EpaperPanel::RefreshFull()
 esp_err_t EpaperPanel::RefreshFullBase()
 {
     return RefreshFullBaseInternal(false);
-}
-
-// Full contrast refresh without the panel reset: the controller keeps its previously
-// loaded waveform LUTs, so the mode-1 update runs one clean sweep instead of the
-// reset/conditioning sequence that reads as several black/white flashes. Both RAM planes
-// are rewritten, so the differential shadow stays seeded and partials remain valid.
-esp_err_t EpaperPanel::RefreshFullQuiet()
-{
-    if (framebuffer_ == nullptr) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    // Deep sleep (display sleep) drops the LUTs, so there is nothing to reuse: fall back
-    // to the full from-reset sequence once to re-establish the controller.
-    if (RequiresBaseRefresh()) {
-        return RefreshFullBaseInternal(false);
-    }
-
-    ResetMetrics();
-    // Register setup without the reset: boil down to the layout the full path uses.
-    ESP_RETURN_ON_ERROR(DriveFullBase(false, false), kTag, "quiet full init failed");
-    ESP_RETURN_ON_ERROR(DisplayFullBase(), kTag, "quiet full base image write failed");
-    ESP_RETURN_ON_ERROR(TurnOnDisplay(), kTag, "quiet full base display update failed");
-    CopyFramebufferToPrevious();
-    base_image_initialized_ = true;
-    wake_refresh_pending_ = false;
-    partial_refresh_count_ = 0;
-    state_ = EpaperPanelState::kActive;
-    return ESP_OK;
 }
 
 // Same frame as RefreshFullBase, driven by the panel's fast OTP waveform instead of the
