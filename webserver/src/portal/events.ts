@@ -2,10 +2,6 @@ import type { PortalDom } from './dom';
 import type { StatusType, ValidatableField } from './types';
 
 interface PortalEventControllers {
-  geminiController: {
-    clearGeminiKey: () => Promise<void>;
-    saveGeminiKey: () => Promise<void>;
-  };
   timeController: {
     clearTimezoneLocation: () => Promise<void>;
     saveTimezoneLocation: () => Promise<void>;
@@ -79,15 +75,6 @@ export function bindPortalEvents(deps: BindPortalEventsDeps) {
   dom.networkList.addEventListener('keydown', event => {
     controllers.wifiController.handleListboxKeyDown(event);
   });
-
-  // --- Gemini API key ---
-  dom.geminiSaveBtn.addEventListener('click', () => {
-    runWithButtonFocus(dom.geminiSaveBtn, () => controllers.geminiController.saveGeminiKey());
-  });
-  dom.geminiClearBtn.addEventListener('click', () => {
-    runWithButtonFocus(dom.geminiClearBtn, () => controllers.geminiController.clearGeminiKey());
-  });
-  dom.geminiApiKeyInput.addEventListener('input', helpers.updateUi);
 
   // --- Time / timezone ---
   dom.timezoneLocationSaveBtn.addEventListener('click', () => {

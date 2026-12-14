@@ -22,7 +22,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "nvs.h"
-#include "power_service.h"
+#include "rtc_time.h"
 #include "sdkconfig.h"
 
 namespace timezone_service {
@@ -433,13 +433,13 @@ bool SetRtcFromEpoch(time_t epoch_seconds)
 
     std::tm local_tm = {};
     localtime_r(&epoch_seconds, &local_tm);
-    return power_service::WriteRtcTime(local_tm) == ESP_OK;
+    return rtc_time::WriteTime(local_tm) == ESP_OK;
 }
 
 bool SetSystemTimeFromRtc()
 {
     std::tm local_tm = {};
-    if (power_service::ReadRtcTime(&local_tm) != ESP_OK) {
+    if (rtc_time::ReadTime(&local_tm) != ESP_OK) {
         return false;
     }
 
@@ -831,6 +831,9 @@ esp_err_t Init()
             return ESP_OK;
         }
 
+        if (rtc_time::Init() != ESP_OK) {
+            ESP_LOGW(kTag, "RTC unavailable; clock will rely on SNTP only");
+        }
         LoadSettingsFromStorage();
         LoadTimeStatusFromStorage();
         if (!s_timezone_name.empty() && !ApplyTimezoneByName(s_timezone_name)) {

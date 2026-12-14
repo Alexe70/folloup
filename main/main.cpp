@@ -1,8 +1,14 @@
-#include "app_shell.h"
+#include "app.h"
 
 #include "esp_err.h"
+#include "esp_log.h"
 #include "nvs_flash.h"
 
+// Entry point for the hardware-only bring-up tree.
+//
+// Everything below app_main is hardware plumbing: panel + e-paper driver, Wi-Fi and
+// captive portal, buttons, PMIC/battery/RTC, IMU, audio codec and SD storage. Product
+// logic (notes, AI agents, sync) is intentionally not present -- see NOTES.md.
 extern "C" void app_main(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -12,5 +18,5 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
-    app_shell::Run();
+    app::Run();
 }

@@ -26,11 +26,6 @@ export interface PortalDom {
   passwordInput: ValidatableField;
   scanBtn: HTMLButtonElement;
   connectBtn: HTMLButtonElement;
-  // Gemini API key
-  geminiCard: CardField;
-  geminiApiKeyInput: ValidatableField & { readOnly: boolean };
-  geminiClearBtn: HTMLButtonElement;
-  geminiSaveBtn: HTMLButtonElement;
   // Time / timezone
   timezoneLocationCard: CardField;
   timezoneSelect: ValidatableField;
@@ -52,13 +47,6 @@ export function createPortalDom(): PortalDom {
     passwordInput: getRequiredElement<ValidatableField>('password'),
     scanBtn: getRequiredElement<HTMLButtonElement>('scanBtn'),
     connectBtn: getRequiredElement<HTMLButtonElement>('connectBtn'),
-
-    geminiCard: getRequiredElement<CardField>('geminiCard'),
-    geminiApiKeyInput: getRequiredElement<ValidatableField & { readOnly: boolean }>(
-      'geminiApiKeyInput'
-    ),
-    geminiClearBtn: getRequiredElement<HTMLButtonElement>('geminiClearBtn'),
-    geminiSaveBtn: getRequiredElement<HTMLButtonElement>('geminiSaveBtn'),
 
     timezoneLocationCard: getRequiredElement<CardField>('timezoneLocationCard'),
     timezoneSelect: getRequiredElement<ValidatableField>('timezoneSelect'),

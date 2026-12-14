@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "pcf85063.h"
+#include "rtc_time.h"
 #include "waveshare_board.h"
 
 namespace power_service {
@@ -411,40 +412,14 @@ esp_err_t SetChargerEnabled(bool enabled)
 
 esp_err_t ReadRtcTime(std::tm* out_time)
 {
-    if (out_time == nullptr) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    esp_err_t err = EnsureRtc();
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    std::tm timeinfo = {};
-    if (!pcf85063::GetTime(s_rtc_device, timeinfo)) {
-        return ESP_FAIL;
-    }
-
-    *out_time = timeinfo;
-    return ESP_OK;
+    // Delegates to rtc_time so the PCF85063 has exactly one open handle and one
+    // BCD/civil conversion path across the firmware.
+    return rtc_time::ReadTime(out_time);
 }
 
 esp_err_t WriteRtcTime(const std::tm& time)
 {
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    esp_err_t err = EnsureRtc();
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    return pcf85063::SetTime(s_rtc_device, time) ? ESP_OK : ESP_FAIL;
+    return rtc_time::WriteTime(time);
 }
 
 esp_err_t RequestShutdown()
