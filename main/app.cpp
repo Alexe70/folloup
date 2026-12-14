@@ -20,7 +20,6 @@
 #include "sd_card.h"
 #include "sleep_runtime.h"
 #include "storage_service.h"
-#include "system_sound_service.h"
 #include "timezone_service.h"
 #include "waveshare_board.h"
 
@@ -268,7 +267,6 @@ void OnButtonEvent(const button_service::ButtonEventInfo& event, void*)
     }
     if (event.event == button_service::ButtonEvent::kSingleClick) {
         ++s_status.button_events;
-        SystemSoundService::GetInstance().PlayCue(SoundCue::kButtonActivate);
         RefreshDisplay("button click");
     }
 }
@@ -324,9 +322,9 @@ void StatusTask(void*)
             s_last_full_refresh_ms = now_ms;
         } else if (now_ms - s_last_full_refresh_ms >= kFullRefreshIntervalMs) {
             s_last_full_refresh_ms = now_ms;
-            ESP_LOGI(kTag, "Scheduled full refresh (interval %lld ms)",
+            ESP_LOGI(kTag, "Scheduled fast full refresh (interval %lld ms)",
                      static_cast<long long>(kFullRefreshIntervalMs));
-            (void)display_service::RequestFullRefresh("full refresh interval");
+            (void)display_service::RequestFastRefresh("full refresh interval");
         }
 
         vTaskDelay(pdMS_TO_TICKS(kStatusPollMs));
@@ -349,7 +347,9 @@ esp_err_t InitHardware()
 
     AudioCodec* codec = waveshare_board::GetAudioCodec();
     if (codec != nullptr) {
-        SystemSoundService::GetInstance().Initialize(codec);
+        // Sound cues disabled per user request; audio codec init kept for
+        // potential future use.
+        (void)codec;
     } else {
         ESP_LOGW(kTag, "audio codec unavailable; sound cues disabled");
     }
