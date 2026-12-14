@@ -4,6 +4,7 @@
 
 #include "axp2101.h"
 #include "esp_log.h"
+#include "esp_idf_version.h"
 #include "esp_sleep.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
@@ -65,6 +66,37 @@ const char* ChargeStateName(ChargeState state)
             return "unknown";
     }
 }
+
+
+// ESP-IDF 6.x deprecated the single-cause query in favour of a bitmap
+// (`esp_sleep_get_wakeup_causes()`), which exists only there. Select on the IDF
+// version macros rather than SFINAE: the trailing return type would be resolved
+// before the overload set is narrowed, and the fallback would then be picked even
+// when the modern API is available.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+esp_sleep_wakeup_cause_t ReadWakeupCause()
+{
+    const uint32_t causes = esp_sleep_get_wakeup_causes();
+    if (causes & (1u << ESP_SLEEP_WAKEUP_GPIO)) {
+        return ESP_SLEEP_WAKEUP_GPIO;
+    }
+    if (causes & (1u << ESP_SLEEP_WAKEUP_EXT1)) {
+        return ESP_SLEEP_WAKEUP_EXT1;
+    }
+    if (causes & (1u << ESP_SLEEP_WAKEUP_TIMER)) {
+        return ESP_SLEEP_WAKEUP_TIMER;
+    }
+    if (causes & (1u << ESP_SLEEP_WAKEUP_UNDEFINED)) {
+        return ESP_SLEEP_WAKEUP_UNDEFINED;
+    }
+    return static_cast<esp_sleep_wakeup_cause_t>(-1);
+}
+#else
+esp_sleep_wakeup_cause_t ReadWakeupCause()
+{
+    return esp_sleep_get_wakeup_cause();
+}
+#endif
 
 const char* WakeupCauseName(esp_sleep_wakeup_cause_t cause)
 {
@@ -273,7 +305,7 @@ esp_err_t Init()
         return ESP_OK;
     }
 
-    const esp_sleep_wakeup_cause_t wakeup_cause = esp_sleep_get_wakeup_cause();
+    const esp_sleep_wakeup_cause_t wakeup_cause = ReadWakeupCause();
     ESP_LOGI(kTag, "Wakeup cause: %s (%d)", WakeupCauseName(wakeup_cause),
              static_cast<int>(wakeup_cause));
 

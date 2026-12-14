@@ -33,8 +33,9 @@ Board: **Waveshare ESP32-S3-ePaper-3.97** (ESP32-S3-WROOM-1-N16R8, 16 MB flash, 
 | `design_tokens`, `project_assets`, `task_config` | Design constants, embedded logos, task priorities/cores |
 | `main` | `app_main` + a minimal demo runtime: brings up every service and renders a live hardware status screen |
 
-Assumption: the ESP-IDF **5.4.1** toolchain. Earlier 5.x releases lack some driver APIs used by
-`audio_hal`.
+Assumption: ESP-IDF **5.4.1 or 6.1.1** (both verified). The I2S struct fields and the sleep
+wakeup-cause API differ between the two lines; the guards are marked `ESP_IDF_VERSION` in
+`board_es8311_codec.cc` and `power_service.cpp`.
 
 ## Build / flash
 
