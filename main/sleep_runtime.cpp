@@ -83,11 +83,20 @@ esp_err_t ConfigureButtonInputs(const char* context)
 esp_err_t ArmGpioWake()
 {
     for (const gpio_num_t pin : kButtonWakePins) {
+        if (!esp_sleep_is_valid_wakeup_gpio(pin)) {
+            ESP_LOGW(kTag, "skipping GPIO%d — not a valid wakeup source", static_cast<int>(pin));
+            continue;
+        }
         ESP_RETURN_ON_ERROR(gpio_wakeup_enable(pin, GPIO_INTR_LOW_LEVEL), kTag,
                             "arm button wake failed on GPIO%d", static_cast<int>(pin));
     }
-    ESP_RETURN_ON_ERROR(gpio_wakeup_enable(WAVESHARE_PMIC_IRQ_PIN, GPIO_INTR_LOW_LEVEL), kTag,
-                        "arm PMIC_IRQ wake failed");
+    if (!esp_sleep_is_valid_wakeup_gpio(WAVESHARE_PMIC_IRQ_PIN)) {
+        ESP_LOGW(kTag, "skipping PMIC_IRQ GPIO%d — not a valid wakeup source",
+                 WAVESHARE_PMIC_IRQ_PIN);
+    } else {
+        ESP_RETURN_ON_ERROR(gpio_wakeup_enable(WAVESHARE_PMIC_IRQ_PIN, GPIO_INTR_LOW_LEVEL), kTag,
+                            "arm PMIC_IRQ wake failed");
+    }
     ESP_RETURN_ON_ERROR(esp_sleep_enable_gpio_wakeup(), kTag, "enable GPIO wake source failed");
     return ESP_OK;
 }
@@ -96,9 +105,13 @@ void DisarmGpioWake()
 {
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
     for (const gpio_num_t pin : kButtonWakePins) {
-        gpio_wakeup_disable(pin);
+        if (esp_sleep_is_valid_wakeup_gpio(pin)) {
+            gpio_wakeup_disable(pin);
+        }
     }
-    gpio_wakeup_disable(WAVESHARE_PMIC_IRQ_PIN);
+    if (esp_sleep_is_valid_wakeup_gpio(WAVESHARE_PMIC_IRQ_PIN)) {
+        gpio_wakeup_disable(WAVESHARE_PMIC_IRQ_PIN);
+    }
 }
 
 // A press that triggered light-sleep entry must be released first, otherwise the armed
