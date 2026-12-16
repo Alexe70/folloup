@@ -78,25 +78,30 @@ esp_err_t ConfigureButtonInputs(const char* context)
 }
 
 // Self-hold latch? Not on this board -- the AXP2101 keeps the rails up.
-// Light sleep uses RTC ext1 wakeup: combines all four buttons + PMIC IRQ into a
-// single wake source that works regardless of digital GPIO isolation, and accepts
-// GPIO0 (invalid for digital wake) without error.
+// Light sleep uses RTC ext1 wakeup for all four buttons (supports GPIO0)
+// plus digital gpio_wakeup for PMIC IRQ (GPIO38 is not an RTC GPIO).
+// PMIC IRQ (GPIO38) is not an RTC GPIO, so it stays on digital gpio_wakeup_enable.
 esp_err_t ArmGpioWake()
 {
     uint64_t pin_mask = 0;
     for (const gpio_num_t pin : kButtonWakePins) {
         pin_mask |= 1ULL << pin;
     }
-    pin_mask |= 1ULL << WAVESHARE_PMIC_IRQ_PIN;
-    // All active-low to GND; ext1 wakes on falling edge.
+    // All four buttons are active-low to GND; ext1 wakes on any low.
     ESP_RETURN_ON_ERROR(esp_sleep_enable_ext1_wakeup(pin_mask, ESP_EXT1_WAKEUP_ANY_LOW),
-                        kTag, "arm ext1 wake failed");
+                        kTag, "arm ext1 wake for buttons failed");
+    // PMIC IRQ wakes on low level via digital GPIO wake.
+    ESP_RETURN_ON_ERROR(gpio_wakeup_enable(WAVESHARE_PMIC_IRQ_PIN, GPIO_INTR_LOW_LEVEL), kTag,
+                        "arm PMIC_IRQ wake failed");
+    ESP_RETURN_ON_ERROR(esp_sleep_enable_gpio_wakeup(), kTag, "enable GPIO wake source failed");
     return ESP_OK;
 }
 
 void DisarmGpioWake()
 {
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    gpio_wakeup_disable(WAVESHARE_PMIC_IRQ_PIN);
 }
 
 // A press that triggered light-sleep entry must be released first, otherwise the armed
