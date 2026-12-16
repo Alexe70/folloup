@@ -403,17 +403,19 @@ void StatusTask(void*)
     }
 }
 
-// DFS + automatic light sleep. min_freq is the XTAL frequency (40 MHz on S3): the CPU
-// drops there whenever no PM lock is held, and tickless idle parks the chip between
-// timer ticks. max_freq stays 240 MHz so panel refreshes and Wi-Fi bursts are not
-// slowed down. light_sleep_enable is what makes the idle loop enter automatic sleep;
-// the explicit 5-minute schedule in sleep_runtime still governs the deep idle state.
+// DFS only. min_freq is the XTAL frequency (40 MHz on S3): the CPU drops there whenever
+// no PM lock is held, and tickless idle parks the chip between timer ticks. max_freq
+// stays 240 MHz so panel refreshes and Wi-Fi bursts are not slowed down.
+// light_sleep_enable is false: auto light sleep (vApplicationSleep) sets a short timer
+// wakeup on every idle entry, which makes our explicit esp_light_sleep_start() fail
+// with ESP_ERR_SLEEP_TOO_SHORT_SLEEP_DURATION (== ESP_ERR_INVALID_ARG). The sleep_runtime
+// schedule owns light sleep instead.
 esp_err_t InitPowerManagement()
 {
     esp_pm_config_t pm_config = {};
     pm_config.max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
     pm_config.min_freq_mhz = 40;  // XTAL
-    pm_config.light_sleep_enable = true;
+    pm_config.light_sleep_enable = false;
 
     const esp_err_t err = esp_pm_configure(&pm_config);
     if (err != ESP_OK) {
