@@ -27,23 +27,15 @@
 namespace {
 
 constexpr const char* kTag = "App";
-constexpr int kStatusPollMs = 30000;  // Background poll: RTC and battery only. SD and Wi-Fi are read on demand in DrawStatusScreen.
 
 
 // ---------------------------------------------------------------------------
 // Live status pulled from the hardware services. Updated by the status task,
 // read by the display renderer (single writer, so a plain struct is enough).
+// RTC, battery, SD and Wi-Fi are read on-demand in DrawStatusScreen; only
+// button state persists across draws.
 // ---------------------------------------------------------------------------
 struct LiveStatus {
-    int battery_percent = 0;
-    uint16_t battery_mv = 0;
-    bool charging = false;
-    bool usb_present = false;
-    float temp_c = 0.0f;
-    int clock_h = 0;
-    int clock_m = 0;
-    int clock_s = 0;
-    bool clock_valid = false;
     int button_events = 0;
     char last_button[48] = {};
 };
@@ -247,7 +239,35 @@ void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*)
 
     const LiveStatus& s = s_status;
 
-    // Read SD and Wi-Fi on-demand for the current frame (no stale background copy).
+    // Read everything fresh on every draw: battery, RTC, SD, Wi-Fi.
+    int batt_percent = 0;
+    uint16_t batt_mv = 0;
+    bool charging = false;
+    bool usb_present = false;
+    float temp_c = 0.0f;
+    {
+        power_service::Status power = {};
+        if (power_service::ReadStatus(&power) == ESP_OK) {
+            batt_percent = power.battery.state_of_charge_percent;
+            batt_mv = power.battery.voltage_mv;
+            charging = power.charge_state == power_service::ChargeState::kCharging;
+            usb_present = power.usb_detected;
+            temp_c = power.battery.temperature_c;
+        }
+    }
+
+    int clock_h = 0, clock_m = 0, clock_s = 0;
+    bool clock_valid = false;
+    {
+        std::tm now = {};
+        if (rtc_time::ReadTime(&now) == ESP_OK) {
+            clock_h = now.tm_hour;
+            clock_m = now.tm_min;
+            clock_s = now.tm_sec;
+            clock_valid = true;
+        }
+    }
+
     const storage_service::StorageStats stats = [&] {
         storage_service::StorageStats out = {};
         storage_service::GetStorageStats(&out);
@@ -263,20 +283,20 @@ void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*)
     DrawText(framebuffer, 24, y, "FOLLOUP HARDWARE", 3);
     y += 44;
 
-    std::snprintf(line, sizeof(line), "BAT %3d%% %4uMV %s", s.battery_percent, s.battery_mv,
-                  s.charging ? "CHG" : (s.usb_present ? "USB" : "BAT"));
+    std::snprintf(line, sizeof(line), "BAT %3d%% %4uMV %s", batt_percent, batt_mv,
+                  charging ? "CHG" : (usb_present ? "USB" : "BAT"));
     DrawText(framebuffer, 24, y, line);
 
     y += kLineHeight;
-    if (s.clock_valid) {
-        std::snprintf(line, sizeof(line), "TIME %02d:%02d:%02d", s.clock_h, s.clock_m, s.clock_s);
+    if (clock_valid) {
+        std::snprintf(line, sizeof(line), "TIME %02d:%02d:%02d", clock_h, clock_m, clock_s);
     } else {
         std::snprintf(line, sizeof(line), "TIME RTC NOT READY");
     }
     DrawText(framebuffer, 24, y, line);
 
     y += kLineHeight;
-    std::snprintf(line, sizeof(line), "BATT %.1fC", static_cast<double>(s.temp_c));
+    std::snprintf(line, sizeof(line), "BATT %.1fC", static_cast<double>(temp_c));
     DrawText(framebuffer, 24, y, line);
 
     y += kLineHeight;
@@ -375,28 +395,11 @@ void OnButtonEvent(const button_service::ButtonEventInfo& event, void*)
 
 void StatusTask(void*)
 {
+    // No periodic background poll needed — DrawStatusScreen reads RTC, battery,
+    // SD and Wi-Fi on-demand.  This task remains only as a potential hook;
+    // it sleeps forever.
     while (true) {
-        power_service::Status power = {};
-        if (power_service::ReadStatus(&power) == ESP_OK) {
-            s_status.battery_percent = power.battery.state_of_charge_percent;
-            s_status.battery_mv = power.battery.voltage_mv;
-            s_status.charging = power.charge_state == power_service::ChargeState::kCharging;
-            s_status.usb_present = power.usb_detected;
-            s_status.temp_c = power.battery.temperature_c;
-        }
-
-        std::tm now = {};
-        if (rtc_time::ReadTime(&now) == ESP_OK) {
-            s_status.clock_h = now.tm_hour;
-            s_status.clock_m = now.tm_min;
-            s_status.clock_s = now.tm_sec;
-            s_status.clock_valid = true;
-        } else {
-            s_status.clock_valid = false;
-        }
-        // No background refresh: partial is tied to buttons, full triggers via
-        // partial-count threshold (kPartialCountToFull flushes ghosting).
-        vTaskDelay(pdMS_TO_TICKS(kStatusPollMs));
+        vTaskDelay(pdMS_TO_TICKS(portMAX_DELAY));
     }
 }
 
