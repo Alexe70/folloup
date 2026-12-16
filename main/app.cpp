@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_system.h"
+#include "driver/gpio.h"
 #include "esp_pm.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -423,6 +424,14 @@ esp_err_t InitPowerManagement()
 
 esp_err_t InitHardware()
 {
+    // Install GPIO ISR service before any component that uses it (button, display, USB).
+    // button_service with power_save calls gpio_install_isr_service internally but may
+    // fail with ESP_INTR_FLAG_IRAM; pre-installing with a lower flag avoids the conflict.
+    esp_err_t isr_ret = gpio_install_isr_service(ESP_INTR_FLAG_LOWMED);
+    if (isr_ret != ESP_OK && isr_ret != ESP_ERR_INVALID_STATE) {
+        ESP_RETURN_ON_ERROR(isr_ret, kTag, "gpio_install_isr_service failed");
+    }
+
     ESP_RETURN_ON_ERROR(waveshare_board::EnablePowerHold(), kTag, "power hold failed");
     ESP_RETURN_ON_ERROR(power_service::Init(), kTag, "power service init failed");
     ESP_RETURN_ON_ERROR(power_service::EnablePowerHold(), kTag, "pmic power hold failed");
