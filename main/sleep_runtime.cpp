@@ -77,41 +77,26 @@ esp_err_t ConfigureButtonInputs(const char* context)
     return err;
 }
 
-// No self-hold latch to preserve on this board -- the AXP2101 keeps the rails up.
-// Light sleep therefore only arms GPIO wake: all four buttons and the PMIC power-key
-// IRQ, all active low, on the digital domain (not RTC ext1).
+// Self-hold latch? Not on this board -- the AXP2101 keeps the rails up.
+// Light sleep uses RTC ext1 wakeup: combines all four buttons + PMIC IRQ into a
+// single wake source that works regardless of digital GPIO isolation, and accepts
+// GPIO0 (invalid for digital wake) without error.
 esp_err_t ArmGpioWake()
 {
+    uint64_t pin_mask = 0;
     for (const gpio_num_t pin : kButtonWakePins) {
-        if (!esp_sleep_is_valid_wakeup_gpio(pin)) {
-            ESP_LOGW(kTag, "skipping GPIO%d — not a valid wakeup source", static_cast<int>(pin));
-            continue;
-        }
-        ESP_RETURN_ON_ERROR(gpio_wakeup_enable(pin, GPIO_INTR_LOW_LEVEL), kTag,
-                            "arm button wake failed on GPIO%d", static_cast<int>(pin));
+        pin_mask |= 1ULL << pin;
     }
-    if (!esp_sleep_is_valid_wakeup_gpio(WAVESHARE_PMIC_IRQ_PIN)) {
-        ESP_LOGW(kTag, "skipping PMIC_IRQ GPIO%d — not a valid wakeup source",
-                 WAVESHARE_PMIC_IRQ_PIN);
-    } else {
-        ESP_RETURN_ON_ERROR(gpio_wakeup_enable(WAVESHARE_PMIC_IRQ_PIN, GPIO_INTR_LOW_LEVEL), kTag,
-                            "arm PMIC_IRQ wake failed");
-    }
-    ESP_RETURN_ON_ERROR(esp_sleep_enable_gpio_wakeup(), kTag, "enable GPIO wake source failed");
+    pin_mask |= 1ULL << WAVESHARE_PMIC_IRQ_PIN;
+    // All active-low to GND; ext1 wakes on falling edge.
+    ESP_RETURN_ON_ERROR(esp_sleep_enable_ext1_wakeup(pin_mask, ESP_EXT1_WAKEUP_ANY_LOW),
+                        kTag, "arm ext1 wake failed");
     return ESP_OK;
 }
 
 void DisarmGpioWake()
 {
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
-    for (const gpio_num_t pin : kButtonWakePins) {
-        if (esp_sleep_is_valid_wakeup_gpio(pin)) {
-            gpio_wakeup_disable(pin);
-        }
-    }
-    if (esp_sleep_is_valid_wakeup_gpio(WAVESHARE_PMIC_IRQ_PIN)) {
-        gpio_wakeup_disable(WAVESHARE_PMIC_IRQ_PIN);
-    }
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);
 }
 
 // A press that triggered light-sleep entry must be released first, otherwise the armed
