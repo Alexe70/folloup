@@ -150,7 +150,7 @@ esp_err_t CreateButton(ButtonContext* context)
     button_gpio_config_t gpio_config = {};
     gpio_config.gpio_num = context->gpio;
     gpio_config.active_level = 0;
-    gpio_config.enable_power_save = false;
+    gpio_config.enable_power_save = true;
     gpio_config.disable_pull = false;
 
     esp_err_t err = iot_button_new_gpio_device(&button_config, &gpio_config,

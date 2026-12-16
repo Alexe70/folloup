@@ -9,7 +9,6 @@ idf_component_register(
         device_sleep_service
         display_service
         epaper_panel
-        imu_service
         power_service
         sd_card
         storage_service

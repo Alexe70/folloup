@@ -13,7 +13,6 @@
 #include "esp_pm.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "imu_service.h"
 #include "nvs_flash.h"
 #include "power_service.h"
 #include "rtc_time.h"
@@ -27,7 +26,7 @@
 namespace {
 
 constexpr const char* kTag = "App";
-constexpr int kStatusPollMs = 2000;
+constexpr int kStatusPollMs = 30000;  // Background poll: RTC and battery only. SD and Wi-Fi are read on demand in DrawStatusScreen.
 
 
 // ---------------------------------------------------------------------------
@@ -44,14 +43,8 @@ struct LiveStatus {
     int clock_m = 0;
     int clock_s = 0;
     bool clock_valid = false;
-    bool sd_mounted = false;
-    uint64_t sd_free_mb = 0;
-    bool wifi_connected = false;
-    int wifi_rssi = 0;
-    float accel_g = 0.0f;
     int button_events = 0;
     char last_button[48] = {};
-    imu_service::ImuSample imu = {};
 };
 
 LiveStatus s_status = {};
@@ -252,6 +245,17 @@ void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*)
     std::memset(framebuffer, 0xFF, static_cast<size_t>(width) * height / 8);
 
     const LiveStatus& s = s_status;
+
+    // Read SD and Wi-Fi on-demand for the current frame (no stale background copy).
+    const storage_service::StorageStats stats = [&] {
+        storage_service::StorageStats out = {};
+        storage_service::GetStorageStats(&out);
+        return out;
+    }();
+    const bool sd_mounted = stats.available;
+    const uint64_t sd_free_mb = stats.free_bytes / (1024ULL * 1024ULL);
+    const wifi_service::UiState wifi = wifi_service::GetUiState();
+
     char line[96];
     int y = 24;
 
@@ -275,21 +279,17 @@ void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*)
     DrawText(framebuffer, 24, y, line);
 
     y += kLineHeight;
-    std::snprintf(line, sizeof(line), "ACCEL %.2fG", static_cast<double>(s.accel_g));
-    DrawText(framebuffer, 24, y, line);
-
-    y += kLineHeight;
-    if (s.sd_mounted) {
+    if (sd_mounted) {
         std::snprintf(line, sizeof(line), "SD MOUNTED %u MB FREE",
-                      static_cast<unsigned>(s.sd_free_mb));
+                      static_cast<unsigned>(sd_free_mb));
     } else {
         std::snprintf(line, sizeof(line), "SD NOT MOUNTED");
     }
     DrawText(framebuffer, 24, y, line);
 
     y += kLineHeight;
-    if (s.wifi_connected) {
-        std::snprintf(line, sizeof(line), "WIFI UP RSSI %d", s.wifi_rssi);
+    if (wifi.connected) {
+        std::snprintf(line, sizeof(line), "WIFI UP RSSI %d", wifi.rssi);
     } else {
         std::snprintf(line, sizeof(line), "WIFI DOWN");
     }
@@ -393,28 +393,6 @@ void StatusTask(void*)
         } else {
             s_status.clock_valid = false;
         }
-
-        const storage_service::StorageStats stats = [&] {
-            storage_service::StorageStats out = {};
-            storage_service::GetStorageStats(&out);
-            return out;
-        }();
-        s_status.sd_mounted = stats.available;
-        s_status.sd_free_mb = stats.free_bytes / (1024ULL * 1024ULL);
-
-        const wifi_service::UiState wifi = wifi_service::GetUiState();
-        s_status.wifi_connected = wifi.connected;
-        s_status.wifi_rssi = wifi.rssi;
-
-        imu_service::ImuSample imu = {};
-        if (imu_service::ReadSample(&imu) == ESP_OK) {
-            s_status.imu = imu;
-            const float magnitude = imu.accel_x_g * imu.accel_x_g + imu.accel_y_g * imu.accel_y_g +
-                                    imu.accel_z_g * imu.accel_z_g;
-            const float root = magnitude > 0.0f ? __builtin_sqrtf(magnitude) : 0.0f;
-            s_status.accel_g = root - 1.0f;
-        }
-
         // No background refresh: partial is tied to buttons, full triggers via
         // partial-count threshold (kPartialCountToFull flushes ghosting).
         vTaskDelay(pdMS_TO_TICKS(kStatusPollMs));
@@ -451,20 +429,10 @@ esp_err_t InitHardware()
 
     wifi_service::Init();
     storage_service::Init();
-    imu_service::Init();
     timezone_service::Init();
 
     ESP_RETURN_ON_ERROR(button_service::Init(), kTag, "button init failed");
     button_service::SetEventHandler(OnButtonEvent, nullptr);
-
-    AudioCodec* codec = waveshare_board::GetAudioCodec();
-    if (codec != nullptr) {
-        // Sound cues disabled per user request; audio codec init kept for
-        // potential future use.
-        (void)codec;
-    } else {
-        ESP_LOGW(kTag, "audio codec unavailable; sound cues disabled");
-    }
 
     ESP_RETURN_ON_ERROR(sleep_runtime::Init(), kTag, "sleep runtime init failed");
     (void)InitPowerManagement();

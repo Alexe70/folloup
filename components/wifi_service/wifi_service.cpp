@@ -47,6 +47,7 @@ constexpr int64_t kScanTimeoutUs = 12 * 1000 * 1000;
 // tearing down an association, so give the driver a few short beats to settle.
 constexpr int kScanStartAttempts = 5;
 constexpr uint32_t kScanStartRetryDelayMs = 100;
+constexpr int64_t kApTimeoutUs = 10 * 60 * 1000000LL;  // 10 minutes
 constexpr size_t kMaxPortalPayloadLen = 512;
 constexpr uint32_t kTransitionTaskStackWords = 8192;
 constexpr UBaseType_t kTransitionQueueDepth = 4;
@@ -130,6 +131,7 @@ void* s_portal_registrar_context = nullptr;
 QueueHandle_t s_transition_queue = nullptr;
 TaskHandle_t s_transition_task = nullptr;
 TaskHandle_t s_callback_task = nullptr;
+esp_timer_handle_t s_ap_timeout_timer = nullptr;
 esp_timer_handle_t s_connect_timer = nullptr;
 esp_timer_handle_t s_scan_timeout_timer = nullptr;
 esp_netif_t* s_sta_netif = nullptr;
@@ -1084,10 +1086,23 @@ void OnScanTimeout(void* arg)
     }
 }
 
+void OnApTimeout(void* arg)
+{
+    (void)arg;
+    ESP_LOGW(kTag, "AP mode timed out with no station connected; disabling Wi-Fi");
+    // The transition worker processes SetAccessPointEnabled/SetWifiEnabled from
+    // any context, so this timer callback is safe.
+    SetAccessPointEnabled(false);
+    SetWifiEnabled(false);
+}
+
 void StopWifiNow()
 {
     ResolveInFlightScan(ESP_ERR_INVALID_STATE);
     CheckOrAbort(esp_timer_stop(s_connect_timer), "esp_timer_stop");
+    if (s_ap_timeout_timer != nullptr) {
+        CheckOrAbort(esp_timer_stop(s_ap_timeout_timer), "esp_timer_stop");
+    }
     StopConfigPortal();
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
@@ -1121,6 +1136,7 @@ void EnterAccessPointModeNow()
     InitializeStack();
     UpdateAccessPointIdentity();
     CheckOrAbort(esp_timer_stop(s_connect_timer), "esp_timer_stop");
+    CheckOrAbort(esp_timer_stop(s_ap_timeout_timer), "esp_timer_stop");
 
     if (!GetUiState().wifi_enabled) {
         StopWifiNow();
@@ -1171,12 +1187,16 @@ void EnterAccessPointModeNow()
     }
 
     StartConfigPortal();
+    CheckOrAbort(esp_timer_start_once(s_ap_timeout_timer, kApTimeoutUs), "esp_timer_start");
+    ESP_LOGI(kTag, "AP started, auto-shutdown in %lld seconds", kApTimeoutUs / 1000000LL);
     Notify(State::kAccessPointMode, GetUiState().ap_ssid);
 }
 
 void StartStationAttempt(bool allow_ap_fallback)
 {
     ResolveInFlightScan(ESP_ERR_INVALID_STATE);
+    CheckOrAbort(esp_timer_stop(s_ap_timeout_timer), "esp_timer_stop");
+
     InitializeStack();
     ReloadSavedCredentials();
 
@@ -1704,6 +1724,15 @@ esp_err_t Init()
         .skip_unhandled_events = true,
     };
     ESP_ERROR_CHECK(esp_timer_create(&scan_timer_args, &s_scan_timeout_timer));
+
+    esp_timer_create_args_t ap_timer_args = {
+        .callback = OnApTimeout,
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_ap_timer",
+        .skip_unhandled_events = true,
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&ap_timer_args, &s_ap_timeout_timer));
 
     s_transition_queue = xQueueCreate(kTransitionQueueDepth, sizeof(TransitionRequest));
     if (s_transition_queue == nullptr) {

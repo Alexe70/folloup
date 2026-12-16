@@ -17,12 +17,6 @@ namespace waveshare_board {
 esp_err_t EnablePowerHold();
 Axp2101* GetPmic();
 
-// Full-duplex ES8311 audio codec (I2C control on the shared sensor bus, audio on
-// I2S0). Lazily constructed on first call and owned by the board; returns nullptr
-// if the shared I2C bus is unavailable. Shared by capture (recording) and playback.
-AudioCodec* GetAudioCodec();
-
-
 esp_err_t EnsureSensorI2cBus(i2c_master_bus_handle_t* out_bus);
 esp_err_t CreateSensorI2cBus(i2c_master_bus_handle_t* out_bus);
 esp_err_t AddPcf85063Device(i2c_master_bus_handle_t bus,

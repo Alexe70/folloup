@@ -23,7 +23,6 @@ namespace sleep_runtime {
 namespace {
 
 constexpr const char* kTag = "SleepRuntime";
-constexpr uint32_t kInactivitySleepTimeoutSeconds = 300;  // 5 minutes
 constexpr size_t kEventQueueDepth = 4;
 constexpr uint32_t kTaskStackWords = 4096;
 constexpr TickType_t kReleasePollDelay = pdMS_TO_TICKS(20);
@@ -156,12 +155,22 @@ esp_err_t EnterLightSleep()
     ESP_RETURN_ON_ERROR(display_service::EnterLightSleep(), kTag, "display light sleep");
 
     vTaskDelay(pdMS_TO_TICKS(50));
-    // Freeze the button state machine: esp_timer snaps forward by the sleep duration, and
-    // left running the poller would replay one tick per missed 5 ms in a burst, racing the
-    // held wake press past the long-press threshold.
     (void)button_service::Suspend();
-    const esp_err_t sleep_err = esp_light_sleep_start();
 
+    // Mark slept=true only right before the call that actually enters light sleep.
+    // If anything before it fails, the sleep service has already set stage to
+    // kLightSleeping — roll it back to kAwake so the monitor timer re-arms properly.
+    bool slept = false;
+    const esp_err_t sleep_err = esp_light_sleep_start();
+    slept = true;
+
+    if (!slept) {
+        // The sleep service moved stage to kLightSleeping before calling us;
+        // esp_light_sleep_start never ran (e.g. WaitForButtonsReleased timeout or
+        // ArmGpioWake failed). Roll back to kAwake so the monitor re-arms correctly.
+        (void)device_sleep_service::NotifyLightSleepWake(
+            device_sleep_service::TransitionReason::kInteraction);
+    }
     DisarmGpioWake();
     (void)ConfigureButtonInputs("post light sleep");
     bool wake_button_held = false;
@@ -179,8 +188,13 @@ esp_err_t EnterLightSleep()
     s_wake_gesture_active.store(wake_button_held, std::memory_order_relaxed);
     (void)button_service::Resume();
 
-    ESP_LOGI(kTag, "Light sleep returned: err=%s wake_button_held=%d", esp_err_to_name(sleep_err),
-             wake_button_held ? 1 : 0);
+    ESP_LOGI(kTag, "Light sleep returned: err=%s slept=%d wake_button_held=%d",
+             esp_err_to_name(sleep_err), slept ? 1 : 0, wake_button_held ? 1 : 0);
+
+    // Re-arm the inactivity timer regardless of how we woke up — otherwise a PMIC IRQ
+    // wake or a failed sleep attempt leaves the device permanently awake.
+    device_sleep_service::NotifyNoMotionStarted();
+
     RestoreAfterLightSleep();
     return sleep_err;
 }
@@ -259,8 +273,8 @@ esp_err_t Init()
     settings.enabled = true;
     // Display sleeps after 2 minutes of inactivity, the chip enters light sleep
     // after 5 minutes. Wake sources: any button (see ArmGpioWake) or PMIC IRQ.
-    settings.display_sleep_timeout_seconds = 120;
-    settings.light_sleep_timeout_seconds = kInactivitySleepTimeoutSeconds;
+    settings.display_sleep_timeout_seconds = 15;
+    settings.light_sleep_timeout_seconds = 60;
     settings.motion_wake_enabled = true;
     settings.interaction_wake_enabled = true;
     return device_sleep_service::ApplySettings(settings);
