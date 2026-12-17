@@ -26,6 +26,7 @@ public:
     bool OutputData(const int16_t* data, size_t samples);
     virtual bool InputData(std::vector<int16_t>& data);
     int ReadInputSamples(std::vector<int16_t>& data);
+    int ReadRaw(int16_t* buf, int samples);
     virtual void Start();
     virtual void Shutdown();
 

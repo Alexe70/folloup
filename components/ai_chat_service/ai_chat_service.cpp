@@ -4,6 +4,10 @@
 #include <string>
 #include <vector>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <mutex>
+
 #include "audio_codec.h"
 #include "board_es8311_codec.h"
 #include "esp_log.h"
@@ -23,6 +27,7 @@ constexpr const char* kDeviceToken = "d3v1c3_ch4t_t0k3n_2026";
 
 constexpr int kSampleRate = 16000;
 constexpr int kMaxRecordSamples = kSampleRate * 10;  // safety limit
+constexpr int kReadChunkSamples = 240;               // I2S DMA frames per read
 
 // WAV header for 16-bit 16 kHz mono
 #pragma pack(push, 1)
@@ -56,6 +61,8 @@ static std::string s_response_text;
 static std::vector<int16_t> s_audio_buffer;
 static std::string s_last_task_id;
 static int s_poll_attempts = 0;
+static TaskHandle_t s_recording_task = nullptr;
+static std::mutex s_buffer_mutex;
 
 // --- Forward declarations ---
 static AudioCodec* EnsureCodec();
@@ -69,6 +76,7 @@ static bool CheckResponse(const std::string& json, std::string& out);
 static esp_err_t HttpEventHandler(esp_http_client_event_t* evt);
 static HttpResp HttpPost(const std::string& url, const std::string& ct, const std::string& body);
 static HttpResp HttpGet(const std::string& url);
+static void RecordingTaskFunc(void* arg);
 
 // --- Public API ---
 
@@ -90,7 +98,7 @@ void Poll() {
         case State::kRecording: {
             // Safety timeout
             int64_t elapsed_ms = esp_timer_get_time() / 1000;
-            (void)elapsed_ms; // unused without start_us, but keeping safety
+            (void)elapsed_ms;
             break;
         }
         case State::kWaitingResponse:
@@ -109,6 +117,10 @@ void StartRecording() {
     s_audio_buffer.reserve(kMaxRecordSamples);
     codec->EnableInput(true);
     s_state = State::kRecording;
+
+    // Spawn a task that reads I2S samples as they arrive
+    xTaskCreate(RecordingTaskFunc, "rec_read", 4096, nullptr, 10, &s_recording_task);
+
     ESP_LOGI(kTag, "Recording started (walkie-talkie)");
 }
 
@@ -123,18 +135,26 @@ void StopAndSend() {
         codec->EnableInput(false);
     }
 
-    // Read remaining samples from codec buffer
+    // Stop the recording reader task
+    if (s_recording_task != nullptr) {
+        vTaskDelete(s_recording_task);
+        s_recording_task = nullptr;
+    }
+
+    // Drain any remaining samples from I2S DMA
     if (codec != nullptr) {
-        std::vector<int16_t> buf;
-        int n = codec->ReadInputSamples(buf);
-        int total_attempts = 0;
-        while (n > 0 && total_attempts < 50) {
-            size_t old = s_audio_buffer.size();
-            s_audio_buffer.resize(old + n);
-            std::memcpy(s_audio_buffer.data() + old, buf.data(), n * sizeof(int16_t));
-            buf.clear();
-            n = codec->ReadInputSamples(buf);
-            ++total_attempts;
+        constexpr int kDrainBufSize = 512;
+        int16_t drain_buf[kDrainBufSize];
+        int total = 0;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            int n = codec->ReadRaw(drain_buf, kDrainBufSize);
+            if (n <= 0) break;
+            std::lock_guard<std::mutex> lock(s_buffer_mutex);
+            s_audio_buffer.insert(s_audio_buffer.end(), drain_buf, drain_buf + n);
+            total += n;
+        }
+        if (total > 0) {
+            ESP_LOGI(kTag, "Drained %d extra samples after stop", total);
         }
     }
 
@@ -157,6 +177,7 @@ static AudioCodec* EnsureCodec() {
 }
 
 static void ClearState() {
+    std::lock_guard<std::mutex> lock(s_buffer_mutex);
     s_audio_buffer.clear();
     s_response_text.clear();
     s_last_task_id.clear();
@@ -164,6 +185,7 @@ static void ClearState() {
 }
 
 static bool IsSilence() {
+    std::lock_guard<std::mutex> lock(s_buffer_mutex);
     if (s_audio_buffer.empty()) return true;
     int64_t sum = 0;
     for (auto s : s_audio_buffer) sum += (s < 0) ? -s : s;
@@ -171,7 +193,12 @@ static bool IsSilence() {
 }
 
 static std::string BuildWav() {
-    size_t data_bytes = s_audio_buffer.size() * sizeof(int16_t);
+    size_t data_bytes;
+    {
+        std::lock_guard<std::mutex> lock(s_buffer_mutex);
+        data_bytes = s_audio_buffer.size() * sizeof(int16_t);
+    }
+
     WavHeader header;
     header.file_size = sizeof(WavHeader) - 8 + data_bytes;
     header.data_size = data_bytes;
@@ -181,10 +208,40 @@ static std::string BuildWav() {
     std::string wav;
     wav.resize(sizeof(WavHeader) + data_bytes);
     std::memcpy(&wav[0], &header, sizeof(WavHeader));
+
     if (data_bytes > 0) {
+        std::lock_guard<std::mutex> lock(s_buffer_mutex);
         std::memcpy(&wav[sizeof(WavHeader)], s_audio_buffer.data(), data_bytes);
     }
     return wav;
+}
+
+static void RecordingTaskFunc(void* arg) {
+    AudioCodec* codec = EnsureCodec();
+    if (codec == nullptr) {
+        s_recording_task = nullptr;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    int16_t buf[kReadChunkSamples];
+
+    while (true) {
+        int n = codec->ReadRaw(buf, kReadChunkSamples);
+        if (n > 0) {
+            std::lock_guard<std::mutex> lock(s_buffer_mutex);
+            if (s_audio_buffer.size() + static_cast<size_t>(n) > kMaxRecordSamples) {
+                // Safety limit reached, stop recording
+                break;
+            }
+            s_audio_buffer.insert(s_audio_buffer.end(), buf, buf + n);
+        }
+        // Yield to let lower-priority tasks run
+        taskYIELD();
+    }
+
+    s_recording_task = nullptr;
+    vTaskDelete(nullptr);
 }
 
 static esp_err_t HttpEventHandler(esp_http_client_event_t* evt) {

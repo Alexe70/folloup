@@ -27,6 +27,10 @@ int AudioCodec::ReadInputSamples(std::vector<int16_t>& data) {
     return Read(data.data(), data.size());
 }
 
+int AudioCodec::ReadRaw(int16_t* buf, int samples) {
+    return Read(buf, samples);
+}
+
 void AudioCodec::Start() {
     if (output_volume_ <= 0) {
         ESP_LOGW(TAG, "Output volume value (%d) is too small, setting to default (10)",
