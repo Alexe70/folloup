@@ -545,7 +545,8 @@ static void OnButtonEvent(const button_service::ButtonEventInfo& event, void*) {
                 return RefreshDisplay("rec start");
             }
             if (event.event == button_service::ButtonEvent::kPressUp ||
-                event.event == button_service::ButtonEvent::kSingleClick) {
+                event.event == button_service::ButtonEvent::kSingleClick ||
+                event.event == button_service::ButtonEvent::kLongPressUp) {
                 ai_chat_service::StopAndSend();
                 s_status.ai_state = ai_chat_service::GetState();
                 return RefreshDisplay("rec stop");
