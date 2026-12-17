@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/task.h>
 #include <mutex>
 
@@ -62,6 +63,8 @@ static std::vector<int16_t> s_audio_buffer;
 static std::string s_last_task_id;
 static int s_poll_attempts = 0;
 static TaskHandle_t s_recording_task = nullptr;
+static TaskHandle_t s_send_task = nullptr;
+static QueueHandle_t s_send_queue = nullptr;
 static std::mutex s_buffer_mutex;
 
 // --- Forward declarations ---
@@ -77,6 +80,7 @@ static esp_err_t HttpEventHandler(esp_http_client_event_t* evt);
 static HttpResp HttpPost(const std::string& url, const std::string& ct, const std::string& body);
 static HttpResp HttpGet(const std::string& url);
 static void RecordingTaskFunc(void* arg);
+static void SendWorkerTask(void* arg);
 
 // --- Public API ---
 
@@ -121,6 +125,11 @@ void StartRecording() {
     // Spawn a task that reads I2S samples as they arrive
     xTaskCreate(RecordingTaskFunc, "rec_read", 4096, nullptr, 10, &s_recording_task);
 
+    if (s_send_queue == nullptr) {
+        s_send_queue = xQueueCreate(2, sizeof(int));
+        xTaskCreate(SendWorkerTask, "send_worker", 4096, nullptr, 10, &s_send_task);
+    }
+
     ESP_LOGI(kTag, "Recording started (walkie-talkie)");
 }
 
@@ -159,14 +168,13 @@ void StopAndSend() {
     }
 
     ESP_LOGI(kTag, "Recording stopped: %d samples", (int)s_audio_buffer.size());
-    s_state = State::kUploading;
 
-    // Upload from a worker task — StopAndSend may be called from a timer/button callback
-    // which cannot block on lwip (will assert).
-    xTaskCreate([](void*) {
-        UploadAndSend();
-        vTaskDelete(nullptr);
-    }, "send_audio", 4096, nullptr, 10, nullptr);
+    // Signal the worker task to run UploadAndSend from a proper task context
+    // (not from a timer/button callback where lwip asserts).
+    if (s_send_queue != nullptr) {
+        int signal = 1;
+        xQueueSend(s_send_queue, &signal, portMAX_DELAY);
+    }
 }
 
 const std::string& GetResponseText() {
@@ -249,6 +257,17 @@ static void RecordingTaskFunc(void* arg) {
 
     s_recording_task = nullptr;
     vTaskDelete(nullptr);
+}
+
+static void SendWorkerTask(void* arg) {
+    int signal = 0;
+    while (true) {
+        if (xQueueReceive(s_send_queue, &signal, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        ESP_LOGI(kTag, "Send worker: starting UploadAndSend");
+        UploadAndSend();
+    }
 }
 
 static esp_err_t HttpEventHandler(esp_http_client_event_t* evt) {
