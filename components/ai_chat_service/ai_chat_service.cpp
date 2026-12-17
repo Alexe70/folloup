@@ -159,7 +159,14 @@ void StopAndSend() {
     }
 
     ESP_LOGI(kTag, "Recording stopped: %d samples", (int)s_audio_buffer.size());
-    UploadAndSend();
+    s_state = State::kUploading;
+
+    // Upload from a worker task — StopAndSend may be called from a timer/button callback
+    // which cannot block on lwip (will assert).
+    xTaskCreate([](void*) {
+        UploadAndSend();
+        vTaskDelete(nullptr);
+    }, "send_audio", 4096, nullptr, 10, nullptr);
 }
 
 const std::string& GetResponseText() {
