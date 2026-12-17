@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "app.h"
+#include "ai_chat_service.h"
 #include "button_service.h"
 #include "device_sleep_service.h"
 #include "display_service.h"
@@ -38,16 +39,24 @@ constexpr const char* kTag = "App";
 struct LiveStatus {
     int button_events = 0;
     char last_button[48] = {};
+    // AI Chat UI state
+    ai_chat_service::State chat_state = ai_chat_service::State::kIdle;
+    std::string chat_response;
 };
 
 LiveStatus s_status = {};
 
 // Screen navigation state for the device UI.
-enum class Screen { kStatus, kWifiMenu };
+enum class Screen { kStatus, kWifiMenu, kAiChat };
 Screen s_current_screen = Screen::kStatus;
-int s_menu_selection = 0;  // 0 = Wi-Fi toggle, 1 = AP toggle
+int s_menu_selection = 0;  // 0 = Wi-Fi toggle, 1 = AP toggle, 2 = AI Chat
+
+// AI Chat polling helpers
+static int64_t s_last_ai_poll_us = 0;
+static bool s_ai_chat_requested_refresh = false;
 
 void DrawWifiMenuScreen(uint8_t* fb, int w, int h, void*);
+void DrawAiChatScreen(uint8_t* fb, int w, int h, void*);
 void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*);
 void SwitchToScreen(Screen screen);
 
@@ -218,10 +227,92 @@ void DrawWifiMenuScreen(uint8_t* framebuffer, int width, int height, void*)
     DrawText(framebuffer, 24, y, line);
     y += kLineHeight;
 
+    // AI Chat
+    std::snprintf(line, sizeof(line), "%s  AI Chat",
+                  s_menu_selection == 2 ? ">" : " ");
+    DrawText(framebuffer, 24, y, line);
+    y += kLineHeight;
+
     y += 12;
-    DrawText(framebuffer, 24, y, "UP/DOWN:select, ACTION:toggle", 1);
+    DrawText(framebuffer, 24, y, "UP/DOWN:select, ACTION:activate", 1);
     y += kLineHeight;
     DrawText(framebuffer, 24, y, "Any other: back", 1);
+}
+
+void DrawAiChatScreen(uint8_t* framebuffer, int width, int height, void*)
+{
+    std::memset(framebuffer, 0xFF, static_cast<size_t>(width) * height / 8);
+
+    const LiveStatus& s = s_status;
+    char line[256];
+    int y = 24;
+
+    DrawText(framebuffer, 24, y, "AI Chat", 3);
+    y += 44;
+
+    switch (s.chat_state) {
+    case ai_chat_service::State::kIdle:
+        DrawText(framebuffer, 24, y, "Press ACTION to start", 2);
+        y += 24;
+        DrawText(framebuffer, 24, y, "Hold device near you, speak", 1);
+        y += kLineHeight;
+        DrawText(framebuffer, 24, y, "up to 10 seconds", 1);
+        break;
+
+    case ai_chat_service::State::kRecording:
+        DrawText(framebuffer, 24, y, "Recording...", 2);
+        y += 24;
+        DrawText(framebuffer, 24, y, "Speak now", 1);
+        break;
+
+    case ai_chat_service::State::kUploading:
+        DrawText(framebuffer, 24, y, "Uploading...", 2);
+        break;
+
+    case ai_chat_service::State::kWaitingResponse:
+        DrawText(framebuffer, 24, y, "Waiting for response...", 2);
+        break;
+
+    case ai_chat_service::State::kDisplaying:
+        DrawText(framebuffer, 24, y, "Response:", 2);
+        y += 24;
+        // Word-wrap response text at ~38 chars for scale 1
+        if (!s.chat_response.empty()) {
+            const char* p = s.chat_response.c_str();
+            int col = 0;
+            char word[64];
+            int wi = 0;
+            while (*p && y < height - 24) {
+                if (*p == ' ' || *p == '\n') {
+                    word[wi] = '\0';
+                    if (col + wi > 38 && col > 0) {
+                        y += kLineHeight;
+                        col = 0;
+                    }
+                    DrawText(framebuffer, 24 + col * 6, y, word, 1);
+                    col += wi + 1;
+                    wi = 0;
+                    if (*p == '\n') {
+                        y += kLineHeight;
+                        col = 0;
+                    }
+                } else if (wi < 62) {
+                    word[wi++] = *p;
+                }
+                ++p;
+            }
+            if (wi > 0) {
+                word[wi] = '\0';
+                if (col + wi > 38 && col > 0) {
+                    y += kLineHeight;
+                }
+                DrawText(framebuffer, 24, y, word, 1);
+            }
+        }
+        y += kLineHeight + 8;
+        DrawText(framebuffer, 24, y, "Any button: back to menu", 1);
+        break;
+    }
 }
 
 void SwitchToScreen(Screen screen)
@@ -229,7 +320,8 @@ void SwitchToScreen(Screen screen)
     s_current_screen = screen;
     s_menu_selection = 0;
     display_service::SetScreenRenderer(
-        screen == Screen::kWifiMenu ? DrawWifiMenuScreen : DrawStatusScreen, nullptr);
+        screen == Screen::kWifiMenu ? DrawWifiMenuScreen :
+        screen == Screen::kAiChat ? DrawAiChatScreen : DrawStatusScreen, nullptr);
 }
 
 void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*)
@@ -321,6 +413,17 @@ void DrawStatusScreen(uint8_t* framebuffer, int width, int height, void*)
     DrawText(framebuffer, 24, y, line, 1);
 }
 
+// Called when the user selects AI Chat from the menu
+void StartAiChat()
+{
+    s_ai_chat_requested_refresh = false;
+    s_status.chat_state = ai_chat_service::State::kRecording;
+    s_status.chat_response.clear();
+    ai_chat_service::StartInteraction();
+    SwitchToScreen(Screen::kAiChat);
+    RefreshDisplay("ai chat start");
+}
+
 void OnButtonEvent(const button_service::ButtonEventInfo& event, void*)
 {
     static const char* kButtonNames[] = {"ACTION", "FN", "UP", "DOWN"};
@@ -364,11 +467,11 @@ void OnButtonEvent(const button_service::ButtonEventInfo& event, void*)
     if (s_current_screen == Screen::kWifiMenu) {
         // Wi-Fi menu navigation
         if (event.button == button_service::ButtonId::kUp) {
-            s_menu_selection = (s_menu_selection > 0) ? s_menu_selection - 1 : 1;
+            s_menu_selection = (s_menu_selection > 0) ? s_menu_selection - 1 : 2;
             return RefreshDisplay("menu up");
         }
         if (event.button == button_service::ButtonId::kDown) {
-            s_menu_selection = (s_menu_selection < 1) ? s_menu_selection + 1 : 0;
+            s_menu_selection = (s_menu_selection < 2) ? s_menu_selection + 1 : 0;
             return RefreshDisplay("menu down");
         }
         if (event.button == button_service::ButtonId::kAction) {
@@ -378,9 +481,12 @@ void OnButtonEvent(const button_service::ButtonEventInfo& event, void*)
                 ESP_LOGI(kTag, "Wi-Fi toggled %s", !was ? "ON" : "OFF");
             } else if (s_menu_selection == 1) {
                 const bool was = wifi_service::GetUiState().access_point_mode;
-
                 wifi_service::SetAccessPointEnabled(!was);
                 ESP_LOGI(kTag, "AP toggled %s", !was ? "ON" : "OFF");
+            } else if (s_menu_selection == 2) {
+                // Start AI Chat
+                StartAiChat();
+                return;
             }
             return RefreshDisplay("menu toggle");
         }
@@ -390,16 +496,38 @@ void OnButtonEvent(const button_service::ButtonEventInfo& event, void*)
         return RefreshDisplay("back to status");
     }
 
+    if (s_current_screen == Screen::kAiChat) {
+        // Any button: go back to menu
+        s_status.chat_state = ai_chat_service::State::kIdle;
+        s_status.chat_response.clear();
+        SwitchToScreen(Screen::kStatus);
+        return RefreshDisplay("ai chat exit");
+    }
+
     RefreshDisplay("button click");
 }
 
 void StatusTask(void*)
 {
-    // No periodic background poll needed — DrawStatusScreen reads RTC, battery,
-    // SD and Wi-Fi on-demand.  This task remains only as a potential hook;
-    // it sleeps forever.
+    // DrawStatusScreen reads RTC, battery, SD and Wi-Fi on-demand.
+    // Also polls AI Chat service.
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(portMAX_DELAY));
+        ai_chat_service::Poll();
+
+        // Update live status from AI Chat service
+        if (s_current_screen == Screen::kAiChat) {
+            s_status.chat_state = ai_chat_service::GetState();
+            s_status.chat_response = ai_chat_service::GetResponseText();
+
+            // Refresh display on state changes during AI Chat
+            static ai_chat_service::State s_prev_state = ai_chat_service::State::kIdle;
+            if (s_status.chat_state != s_prev_state) {
+                s_prev_state = s_status.chat_state;
+                display_service::RequestPartialRefresh("ai chat state");
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(500));  // 500ms interval for AI Chat polling
     }
 }
 

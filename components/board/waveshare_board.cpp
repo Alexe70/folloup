@@ -5,6 +5,7 @@
 #include "waveshare_board_config.h"
 
 #include "axp2101.h"
+#include "board_es8311_codec.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -16,6 +17,7 @@ constexpr const char* kTag = "WaveshareBoard";
 
 i2c_master_bus_handle_t s_sensor_i2c_bus = nullptr;
 std::unique_ptr<Axp2101> s_pmic;
+std::unique_ptr<Es8311Codec> s_audio_codec;
 
 esp_err_t CreateI2cBus(i2c_port_num_t port, gpio_num_t scl_pin, gpio_num_t sda_pin,
                        i2c_master_bus_handle_t* out_bus)
@@ -108,6 +110,32 @@ esp_err_t EnablePowerHold()
 Axp2101* GetPmic()
 {
     return s_pmic.get();
+}
+
+AudioCodec* GetAudioCodec()
+{
+    if (s_audio_codec != nullptr) {
+        return s_audio_codec.get();
+    }
+
+    i2c_master_bus_handle_t bus = nullptr;
+    esp_err_t err = EnsureSensorI2cBus(&bus);
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "Audio codec I2C bus init failed: %s", esp_err_to_name(err));
+        return nullptr;
+    }
+
+    s_audio_codec = std::make_unique<Es8311Codec>(
+        bus, WAVESHARE_SENSOR_I2C_PORT,
+        WAVESHARE_AUDIO_SAMPLE_RATE_HZ, WAVESHARE_AUDIO_SAMPLE_RATE_HZ,
+        WAVESHARE_AUDIO_I2S_MCLK, WAVESHARE_AUDIO_I2S_BCLK, WAVESHARE_AUDIO_I2S_WS,
+        WAVESHARE_AUDIO_I2S_DOUT, WAVESHARE_AUDIO_I2S_DIN, WAVESHARE_AUDIO_PA_PIN,
+        ES8311_CODEC_DEFAULT_ADDR, true, false);
+    s_audio_codec->SetOutputVolume(WAVESHARE_AUDIO_OUTPUT_VOLUME);
+    s_audio_codec->EnableOutput(true);
+    ESP_LOGI(kTag, "ES8311 audio codec created (%d Hz duplex, output enabled, volume %d)",
+             WAVESHARE_AUDIO_SAMPLE_RATE_HZ, WAVESHARE_AUDIO_OUTPUT_VOLUME);
+    return s_audio_codec.get();
 }
 
 esp_err_t EnsureSensorI2cBus(i2c_master_bus_handle_t* out_bus)
