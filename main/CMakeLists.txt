@@ -17,6 +17,7 @@ idf_component_register(
         timezone_service
         wifi_service
         ai_chat_service
+        keyboard_ui
 )
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_17)
