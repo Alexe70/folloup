@@ -68,6 +68,7 @@ struct LiveStatus {
     int batt_percent = 0;
     bool wifi_enabled = false;
     bool wifi_connected = false;
+    std::string wifi_ssid;
     ai_chat_service::State ai_state = ai_chat_service::State::kIdle;
     std::string ai_response;
 };
@@ -205,11 +206,17 @@ void DrawText(uint8_t* fb, int x, int y, const char* text, int scale = 2) {
 }
 
 static void DrawStatusLine(uint8_t* fb, int width) {
-    char line[48];
-    std::snprintf(line, sizeof(line), "WiFi:%s", s_status.wifi_enabled ? "ON" : "OFF");
+    char line[64];
+
+    if (s_status.wifi_connected && !s_status.wifi_ssid.empty()) {
+        std::snprintf(line, sizeof(line), "%.20s", s_status.wifi_ssid.c_str());
+    } else {
+        std::snprintf(line, sizeof(line), "WiFi:%s", s_status.wifi_enabled ? "ON" : "OFF");
+    }
     DrawText(fb, 4, 4, line, 1);
+
     std::snprintf(line, sizeof(line), "BAT %d%%", s_status.batt_percent);
-    int text_w = std::strlen(line) * 6;
+    int text_w = static_cast<int>(std::strlen(line)) * 6;
     DrawText(fb, width - text_w - 4, 4, line, 1);
 }
 
@@ -680,6 +687,7 @@ static void StatusTask(void*) {
             const wifi_service::UiState wifi = wifi_service::GetUiState();
             s_status.wifi_enabled = wifi.wifi_enabled;
             s_status.wifi_connected = wifi.connected;
+            s_status.wifi_ssid = wifi.ssid;
         }
 
         // AI Chat state tracking
