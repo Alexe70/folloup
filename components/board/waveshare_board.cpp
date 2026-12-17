@@ -72,7 +72,11 @@ void ConfigurePmicRails(Axp2101* pmic)
     pmic->SetPowerKeyPressOffTime(Axp2101::PowerKeyPressOffTime::k6S);
     pmic->SetPowerKeyPressOnTime(Axp2101::PowerKeyPressOnTime::k1S);
     pmic->SetIrqLevelTime(Axp2101::IrqLevelTime::k1S);
-    pmic->SetButtonPowerOffEnabled(true);
+    // PMIC hardware power-off via power key is disabled: it would kill the rails on any
+    // press >1s (IrqLevelTime), which is too easy to trigger accidentally and leaves GPIO
+    // pull-ups dead until the PMIC reboots. A sustained 6s hold still works as the PMIC
+    // hardware timeout and is the escape for a wedged firmware.
+    pmic->SetButtonPowerOffEnabled(false);
 
     // Power-key IRQs only. VBUS insert/remove is deliberately excluded: nothing consumes
     // those events, and the PMIC IRQ line is a light-sleep wake source, so enabling them
