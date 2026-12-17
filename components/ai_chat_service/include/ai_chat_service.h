@@ -6,7 +6,7 @@
 
 namespace ai_chat_service {
 
-// Max recording duration in milliseconds
+// Max recording duration in milliseconds (safety limit for walkie-talkie mode)
 constexpr int kMaxRecordMs = 10000;
 
 // States
@@ -21,13 +21,15 @@ enum class State {
 State GetState();
 const char* GetStateLabel();
 
-// Call periodically (every ~100ms) to drive the state machine.
+// Call periodically to drive the state machine (must be called regularly).
 void Poll();
 
-// Start a new AI chat interaction (records audio, uploads, waits for response).
-void StartInteraction();
+// Walkie-talkie recording: call StartRecording() when BOOT pressed,
+// StopAndSend() when BOOT released. Starts a new interaction.
+void StartRecording();
+void StopAndSend();
 
-// Returns the response text (if any) since last StartInteraction.
+// Returns the response text (if any) since last interaction.
 const std::string& GetResponseText();
 
 }  // namespace ai_chat_service

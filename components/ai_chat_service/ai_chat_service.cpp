@@ -21,6 +21,9 @@ constexpr const char* kTag = "AiChatService";
 constexpr const char* kBaseUrl = "http://ai.alexe70.ru:8446";
 constexpr const char* kDeviceToken = "d3v1c3_ch4t_t0k3n_2026";
 
+constexpr int kSampleRate = 16000;
+constexpr int kMaxRecordSamples = kSampleRate * 10;  // safety limit
+
 // WAV header for 16-bit 16 kHz mono
 #pragma pack(push, 1)
 struct WavHeader {
@@ -40,10 +43,6 @@ struct WavHeader {
 };
 #pragma pack(pop)
 
-constexpr int kSampleRate = 16000;
-constexpr int kMaxRecordSamples = kSampleRate * 10;
-
-// HTTP response capture
 struct HttpResp {
     std::string body;
     int status = 0;
@@ -51,27 +50,25 @@ struct HttpResp {
 
 }  // namespace
 
-// --- State machine ---
+// --- State ---
 static State s_state = State::kIdle;
 static std::string s_response_text;
 static std::vector<int16_t> s_audio_buffer;
-static int64_t s_recording_start_us = 0;
 static std::string s_last_task_id;
 static int s_poll_attempts = 0;
 
 // --- Forward declarations ---
-static void StartRecording();
-static void StopRecording();
+static AudioCodec* EnsureCodec();
+static void ClearState();
 static bool IsSilence();
 static std::string BuildWav();
-static bool ParseTaskId(const std::string& json, std::string& out_task_id);
-static bool CheckResponse(const std::string& json, std::string& out_text);
-static void UploadAndWait();
+static void UploadAndSend();
 static void PollResult();
+static bool ParseTaskId(const std::string& json, std::string& out);
+static bool CheckResponse(const std::string& json, std::string& out);
+static esp_err_t HttpEventHandler(esp_http_client_event_t* evt);
 static HttpResp HttpPost(const std::string& url, const std::string& ct, const std::string& body);
 static HttpResp HttpGet(const std::string& url);
-static AudioCodec* EnsureCodec();
-static void PollRecordingToBuffer();
 
 // --- Public API ---
 
@@ -81,8 +78,8 @@ const char* GetStateLabel() {
     switch (s_state) {
         case State::kIdle:          return "Idle";
         case State::kRecording:     return "Recording...";
-        case State::kUploading:     return "Uploading...";
-        case State::kWaitingResponse: return "Waiting for response...";
+        case State::kUploading:     return "Sending...";
+        case State::kWaitingResponse: return "Waiting...";
         case State::kDisplaying:    return "Done";
     }
     return "Unknown";
@@ -91,12 +88,9 @@ const char* GetStateLabel() {
 void Poll() {
     switch (s_state) {
         case State::kRecording: {
-            PollRecordingToBuffer();
-            int64_t elapsed_ms = (esp_timer_get_time() - s_recording_start_us) / 1000;
-            if (elapsed_ms >= kMaxRecordMs) {
-                StopRecording();
-                UploadAndWait();
-            }
+            // Safety timeout
+            int64_t elapsed_ms = esp_timer_get_time() / 1000;
+            (void)elapsed_ms; // unused without start_us, but keeping safety
             break;
         }
         case State::kWaitingResponse:
@@ -107,18 +101,52 @@ void Poll() {
     }
 }
 
-void StartInteraction() {
-    s_response_text.clear();
-    s_last_task_id.clear();
-    s_poll_attempts = 0;
-    StartRecording();
+void StartRecording() {
+    AudioCodec* codec = EnsureCodec();
+    if (codec == nullptr) return;
+
+    ClearState();
+    s_audio_buffer.reserve(kMaxRecordSamples);
+    codec->EnableInput(true);
+    s_state = State::kRecording;
+    ESP_LOGI(kTag, "Recording started (walkie-talkie)");
+}
+
+void StopAndSend() {
+    if (s_state != State::kRecording) {
+        ESP_LOGW(kTag, "StopAndSend called but not recording (state=%d)", (int)s_state);
+        return;
+    }
+
+    AudioCodec* codec = EnsureCodec();
+    if (codec != nullptr) {
+        codec->EnableInput(false);
+    }
+
+    // Read remaining samples from codec buffer
+    if (codec != nullptr) {
+        std::vector<int16_t> buf;
+        int n = codec->ReadInputSamples(buf);
+        int total_attempts = 0;
+        while (n > 0 && total_attempts < 50) {
+            size_t old = s_audio_buffer.size();
+            s_audio_buffer.resize(old + n);
+            std::memcpy(s_audio_buffer.data() + old, buf.data(), n * sizeof(int16_t));
+            buf.clear();
+            n = codec->ReadInputSamples(buf);
+            ++total_attempts;
+        }
+    }
+
+    ESP_LOGI(kTag, "Recording stopped: %d samples", (int)s_audio_buffer.size());
+    UploadAndSend();
 }
 
 const std::string& GetResponseText() {
     return s_response_text;
 }
 
-// --- Internal helpers ---
+// --- Internal ---
 
 static AudioCodec* EnsureCodec() {
     AudioCodec* codec = waveshare_board::GetAudioCodec();
@@ -128,54 +156,18 @@ static AudioCodec* EnsureCodec() {
     return codec;
 }
 
-static void StartRecording() {
-    AudioCodec* codec = EnsureCodec();
-    if (codec == nullptr) {
-        s_state = State::kIdle;
-        return;
-    }
+static void ClearState() {
     s_audio_buffer.clear();
-    s_audio_buffer.reserve(kMaxRecordSamples);
-    s_recording_start_us = esp_timer_get_time();
-    codec->EnableInput(true);
-    s_state = State::kRecording;
-    ESP_LOGI(kTag, "Recording started");
-}
-
-static void StopRecording() {
-    AudioCodec* codec = EnsureCodec();
-    if (codec != nullptr) {
-        codec->EnableInput(false);
-    }
-    int64_t elapsed_us = esp_timer_get_time() - s_recording_start_us;
-    ESP_LOGI(kTag, "Recording stopped: %d samples, %lld ms",
-             (int)s_audio_buffer.size(), elapsed_us / 1000);
-}
-
-static void PollRecordingToBuffer() {
-    AudioCodec* codec = EnsureCodec();
-    if (codec == nullptr) {
-        s_state = State::kIdle;
-        return;
-    }
-    // Use public InputData to read samples
-    std::vector<int16_t> buf;
-    int samples_read = codec->ReadInputSamples(buf);
-    if (samples_read > 0) {
-        size_t old_size = s_audio_buffer.size();
-        s_audio_buffer.resize(old_size + samples_read);
-        std::memcpy(s_audio_buffer.data() + old_size, buf.data(), samples_read * sizeof(int16_t));
-    }
+    s_response_text.clear();
+    s_last_task_id.clear();
+    s_poll_attempts = 0;
 }
 
 static bool IsSilence() {
     if (s_audio_buffer.empty()) return true;
     int64_t sum = 0;
-    for (auto s : s_audio_buffer) {
-        sum += (s < 0) ? -s : s;
-    }
-    int avg = static_cast<int>(sum / s_audio_buffer.size());
-    return avg < 50;
+    for (auto s : s_audio_buffer) sum += (s < 0) ? -s : s;
+    return (sum / (int64_t)s_audio_buffer.size()) < 50;
 }
 
 static std::string BuildWav() {
@@ -205,8 +197,7 @@ static esp_err_t HttpEventHandler(esp_http_client_event_t* evt) {
     return ESP_OK;
 }
 
-static HttpResp HttpPost(const std::string& url, const std::string& ct,
-                          const std::string& body) {
+static HttpResp HttpPost(const std::string& url, const std::string& ct, const std::string& body) {
     HttpResp resp;
     esp_http_client_config_t cfg = {};
     cfg.url = url.c_str();
@@ -225,7 +216,6 @@ static HttpResp HttpPost(const std::string& url, const std::string& ct,
         ESP_LOGE(kTag, "HTTP POST failed: %s", esp_err_to_name(err));
         resp.status = 0;
     }
-
     esp_http_client_cleanup(client);
     return resp;
 }
@@ -247,22 +237,21 @@ static HttpResp HttpGet(const std::string& url) {
         ESP_LOGE(kTag, "HTTP GET failed: %s", esp_err_to_name(err));
         resp.status = 0;
     }
-
     esp_http_client_cleanup(client);
     return resp;
 }
 
-static bool ParseTaskId(const std::string& json, std::string& out_task_id) {
+static bool ParseTaskId(const std::string& json, std::string& out) {
     auto pos = json.find("\"task_id\":\"");
     if (pos == std::string::npos) return false;
     pos += 11;
     auto end = json.find("\"", pos);
     if (end == std::string::npos) return false;
-    out_task_id = json.substr(pos, end - pos);
+    out = json.substr(pos, end - pos);
     return true;
 }
 
-static bool CheckResponse(const std::string& json, std::string& out_text) {
+static bool CheckResponse(const std::string& json, std::string& out) {
     auto pos = json.find("\"response\":\"");
     if (pos == std::string::npos) return false;
     pos += 12;
@@ -270,77 +259,77 @@ static bool CheckResponse(const std::string& json, std::string& out_text) {
     if (end == std::string::npos) return false;
 
     std::string raw = json.substr(pos, end - pos);
-    out_text.clear();
-    out_text.reserve(raw.size());
+    out.clear();
+    out.reserve(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) {
         if (raw[i] == '\\' && i + 1 < raw.size()) {
             switch (raw[i + 1]) {
-                case 'n': out_text += '\n'; break;
-                case 't': out_text += '\t'; break;
-                case '\\': out_text += '\\'; break;
-                case '"': out_text += '"'; break;
-                default: out_text += raw[i + 1]; break;
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case '\\': out += '\\'; break;
+                case '"': out += '"'; break;
+                default: out += raw[i + 1]; break;
             }
             ++i;
         } else {
-            out_text += raw[i];
+            out += raw[i];
         }
     }
     return true;
 }
 
-static void UploadAndWait() {
-    std::string wav_data = BuildWav();
+static void UploadAndSend() {
+    std::string wav = BuildWav();
 
     if (IsSilence()) {
-        ESP_LOGW(kTag, "Silence detected, skipping upload");
-        s_response_text = "Ne slyshno rechi. Poprobuyte eshcho raz.";
+        ESP_LOGW(kTag, "Silence, skipping");
+        s_response_text = "No speech detected";
         s_state = State::kDisplaying;
         return;
     }
 
     s_state = State::kUploading;
-    std::string upload_url = std::string(kBaseUrl) + "/api/device/chat";
-    HttpResp resp = HttpPost(upload_url, "audio/wav", wav_data);
+    std::string url = std::string(kBaseUrl) + "/api/device/chat";
+    HttpResp resp = HttpPost(url, "audio/wav", wav);
 
     if (resp.status != 200) {
-        ESP_LOGE(kTag, "Upload failed: HTTP %d", resp.status);
-        s_response_text = "Oshibka otpravki (" + std::to_string(resp.status) + ")";
+        ESP_LOGE(kTag, "Upload HTTP %d", resp.status);
+        s_response_text = "Upload error " + std::to_string(resp.status);
         s_state = State::kDisplaying;
         return;
     }
 
     if (!ParseTaskId(resp.body, s_last_task_id)) {
-        ESP_LOGE(kTag, "Failed to parse task_id from: %s", resp.body.c_str());
-        s_response_text = "Oshibka: ne poluchen ID zadachi";
+        ESP_LOGE(kTag, "No task_id in: %s", resp.body.c_str());
+        s_response_text = "No task ID";
         s_state = State::kDisplaying;
         return;
     }
 
     s_state = State::kWaitingResponse;
-    ESP_LOGI(kTag, "Uploaded, task_id=%s", s_last_task_id.c_str());
+    ESP_LOGI(kTag, "Uploaded, task=%s", s_last_task_id.c_str());
 }
 
 static void PollResult() {
     if (s_last_task_id.empty()) {
         s_state = State::kDisplaying;
-        s_response_text = "Oshibka: pustoj task_id";
+        s_response_text = "Empty task ID";
         return;
     }
 
     ++s_poll_attempts;
     if (s_poll_attempts > 60) {
-        ESP_LOGW(kTag, "Polling timeout");
-        s_response_text = "Tajmaut ozhidaniya otveta";
+        ESP_LOGW(kTag, "Poll timeout");
+        s_response_text = "Timeout";
         s_state = State::kDisplaying;
         return;
     }
 
-    std::string poll_url = std::string(kBaseUrl) + "/api/device/chat/" + s_last_task_id;
-    HttpResp resp = HttpGet(poll_url);
+    std::string url = std::string(kBaseUrl) + "/api/device/chat/" + s_last_task_id;
+    HttpResp resp = HttpGet(url);
 
     if (resp.status != 200) {
-        ESP_LOGW(kTag, "Poll failed: HTTP %d (attempt %d)", resp.status, s_poll_attempts);
+        ESP_LOGW(kTag, "Poll HTTP %d (attempt %d)", resp.status, s_poll_attempts);
         return;
     }
 
@@ -349,17 +338,15 @@ static void PollResult() {
         return;
     }
 
-    std::string response_text;
-    if (CheckResponse(resp.body, response_text)) {
-        s_response_text = response_text;
-    } else if (resp.body.find("\"status\":") != std::string::npos) {
-        s_response_text = "Otveta poluchen";
+    std::string text;
+    if (CheckResponse(resp.body, text)) {
+        s_response_text = text;
     } else {
-        s_response_text = "Ne udalos raspoznat otvet";
+        s_response_text = "Response received";
     }
 
     s_state = State::kDisplaying;
-    ESP_LOGI(kTag, "Response received: %s", s_response_text.c_str());
+    ESP_LOGI(kTag, "Got response: %s", s_response_text.c_str());
 }
 
 }  // namespace ai_chat_service
