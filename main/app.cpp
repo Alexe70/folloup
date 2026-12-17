@@ -33,17 +33,37 @@ constexpr const char* kTag = "App";
 enum class Screen {
     kMainMenu,
     kWifiSettings,
+    kNetworks,         // scanned network list
+    kPasswordEntry,    // password entry screen
     kAiChat,
 };
 
 // Navigation state
 static Screen s_current_screen = Screen::kMainMenu;
-static int s_menu_selection = 0;  // 0 = AI Chat, 1 = Wi-Fi Settings
-static int s_wifi_selection = 0;  // 0 = Wi-Fi toggle, 1 = AP toggle
+static int s_menu_selection = 0;        // 0 = AI Chat, 1 = Wi-Fi Settings
+static int s_wifi_selection = 0;        // 0 = Wi-Fi toggle, 1 = AP toggle, 2 = Networks
+static int s_network_selection = 0;     // selected network index
+
+// Password entry state
+static std::string s_password_ssid;     // SSID we're entering password for
+static std::string s_password_buf;      // accumulated password
+static int s_password_scroll_idx = 0;   // which char in password alphabet is selected
+
+// Wi-Fi scan state (whether to trigger scan on entering network screen)
+static bool s_network_scan_requested = false;
+static bool s_connecting = false;
+static int s_connection_result = 0;     // -1 = fail, 0 = none/pending, 1 = success
+
+// Password alphabet (characters to scroll through)
+constexpr const char kPasswordAlphabet[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !@#$%^&*()_+-=[]{}|;:',.<>?/~`\"";
+constexpr int kPasswordAlphabetLen = sizeof(kPasswordAlphabet) - 1;
 
 // Display refresh counter
 static int s_partial_count = 0;
 static constexpr int kPartialCountToFull = 20;
+
+// Scan state tracking for one-shot refresh
+static wifi_service::ScanState s_prev_scan_state = wifi_service::ScanState::kIdle;
 
 // Live status (read by display, updated by status task)
 struct LiveStatus {
@@ -156,7 +176,6 @@ void DrawText(uint8_t* fb, int x, int y, const char* text, int scale = 2) {
 }
 
 static void DrawStatusLine(uint8_t* fb, int width) {
-    // Top status bar: Wi-Fi icon + batt % in right corner, scale 1
     char line[48];
     std::snprintf(line, sizeof(line), "WiFi:%s", s_status.wifi_enabled ? "ON" : "OFF");
     DrawText(fb, 4, 4, line, 1);
@@ -208,8 +227,105 @@ static void DrawWifiSettings(uint8_t* fb, int width, int height, void*) {
     DrawText(fb, 24, y, line);
     y += kLineHeight;
 
+    std::snprintf(line, sizeof(line), "%s Networks",
+                  s_wifi_selection == 2 ? ">" : " ");
+    DrawText(fb, 24, y, line);
+    y += kLineHeight;
+
     y = height - 40;
-    DrawText(fb, 24, y, "SELECT: toggle, SELECT hold: back", 1);
+    DrawText(fb, 24, y, "SELECT: toggle/enter", 1);
+    y += kLineHeight;
+    DrawText(fb, 24, y, "SELECT hold: back", 1);
+}
+
+static void DrawNetworksScreen(uint8_t* fb, int width, int height, void*) {
+    std::memset(fb, 0xFF, static_cast<size_t>(width) * height / 8);
+    DrawStatusLine(fb, width);
+
+    wifi_service::ScanSnapshot snap = wifi_service::GetScanSnapshot();
+    char line[128];
+    int y = 40;
+
+    DrawText(fb, 24, y, "Wi-Fi Networks", 3);
+    y += 48;
+
+    if (snap.state == wifi_service::ScanState::kRunning) {
+        DrawText(fb, 24, y, "Scanning...", 2);
+        y += kLineHeight;
+        int cnt = (int)snap.networks.size();
+        if (cnt > 0) {
+            std::snprintf(line, sizeof(line), "(%d found so far)", cnt);
+            DrawText(fb, 24, y, line, 1);
+        }
+    } else if (snap.networks.empty()) {
+        DrawText(fb, 24, y, "No networks found", 2);
+        y += kLineHeight;
+        DrawText(fb, 24, y, "SELECT hold: back", 1);
+    } else {
+        int total = (int)snap.networks.size();
+        // Show up to ~8 networks
+        int start = s_network_selection;
+        if (start > 0) {
+            DrawText(fb, 24, y, "[...]", 1);
+            y += kLineHeight;
+        }
+        for (int i = start; i < total && y < height - 32; ++i) {
+            char prefix = (i == s_network_selection) ? '>' : ' ';
+            int rssi = snap.networks[i].rssi;
+            bool open = snap.networks[i].IsOpen();
+            std::snprintf(line, sizeof(line), "%c %s [%d]%s",
+                          prefix, snap.networks[i].ssid.c_str(),
+                          rssi, open ? " OPEN" : "");
+            DrawText(fb, 24, y, line, 1);
+            y += kLineHeight;
+        }
+        y = height - 24;
+        DrawText(fb, 24, y, "SELECT: connect", 1);
+    }
+}
+
+static void DrawPasswordEntryScreen(uint8_t* fb, int width, int height, void*) {
+    std::memset(fb, 0xFF, static_cast<size_t>(width) * height / 8);
+    DrawStatusLine(fb, width);
+
+    int y = 40;
+    DrawText(fb, 24, y, "Password for:", 2);
+    y += 24;
+    // Truncate SSID if too long
+    char ssid_trunc[40];
+    std::snprintf(ssid_trunc, sizeof(ssid_trunc), "%.28s", s_password_ssid.c_str());
+    DrawText(fb, 24, y, ssid_trunc, 2);
+    y += 32;
+
+    // Show current password being typed
+    char masked[64];
+    for (int i = 0; i < (int)s_password_buf.size() && i < 60; ++i) {
+        masked[i] = '*';
+    }
+    if (s_password_buf.size() > 60) {
+        std::snprintf(masked, sizeof(masked), "(60+ chars)");
+    } else {
+        masked[s_password_buf.size()] = '\0';
+    }
+    DrawText(fb, 24, y, masked, 2);
+    y += 28;
+
+    // Show the "cursor" — selected char from alphabet
+    char current = kPasswordAlphabet[s_password_scroll_idx];
+    char cursor_line[8];
+    std::snprintf(cursor_line, sizeof(cursor_line), "[%c]", current);
+    DrawText(fb, 24, y, cursor_line, 2);
+    y += 28;
+
+    // Instructions
+    y += 12;
+    DrawText(fb, 24, y, "UP/DOWN: scroll char", 1);
+    y += kLineHeight;
+    DrawText(fb, 24, y, "SELECT: add char", 1);
+    y += kLineHeight;
+    DrawText(fb, 24, y, "Hold BOOT: done / connect", 1);
+    y += kLineHeight;
+    DrawText(fb, 24, y, "Hold SELECT: cancel", 1);
 }
 
 static void DrawAiChatScreen(uint8_t* fb, int width, int height, void*) {
@@ -231,7 +347,6 @@ static void DrawAiChatScreen(uint8_t* fb, int width, int height, void*) {
     case ai_chat_service::State::kRecording:
         DrawText(fb, 24, y, "[Recording]", 3);
         y += 48;
-        // Animate: draw a "REC" indicator
         DrawText(fb, 24, y, "Release BOOT to send", 1);
         break;
 
@@ -285,15 +400,33 @@ static void SwitchToScreen(Screen screen) {
     switch (screen) {
     case Screen::kMainMenu:
         s_menu_selection = 0;
+        s_connecting = false;
+        s_connection_result = 0;
         display_service::SetScreenRenderer(DrawMainMenu, nullptr);
         break;
     case Screen::kWifiSettings:
         s_wifi_selection = 0;
+        s_connecting = false;
+        s_connection_result = 0;
         display_service::SetScreenRenderer(DrawWifiSettings, nullptr);
+        break;
+    case Screen::kNetworks:
+        s_network_selection = 0;
+        s_connecting = false;
+        s_connection_result = 0;
+        s_network_scan_requested = true;
+        display_service::SetScreenRenderer(DrawNetworksScreen, nullptr);
+        break;
+    case Screen::kPasswordEntry:
+        s_password_scroll_idx = 0;
+        s_password_buf.clear();
+        display_service::SetScreenRenderer(DrawPasswordEntryScreen, nullptr);
         break;
     case Screen::kAiChat:
         s_status.ai_state = ai_chat_service::GetState();
         s_status.ai_response = ai_chat_service::GetResponseText();
+        s_connecting = false;
+        s_connection_result = 0;
         display_service::SetScreenRenderer(DrawAiChatScreen, nullptr);
         break;
     }
@@ -319,22 +452,59 @@ static void OnButtonEvent(const button_service::ButtonEventInfo& event, void*) {
     }
 
     // Wire mapping:
-    //   kAction (GPIO0 / BOOT)  -> walkie-talkie record
+    //   kAction (GPIO0 / BOOT)  -> walkie-talkie record (AI Chat) / password confirm
     //   kFunction (GPIO5)       -> SELECT (navigate / confirm / long press = back)
     //   kUp/kDown               -> navigation
+
+    // --- Password entry screen (special handling) ---
+    if (s_current_screen == Screen::kPasswordEntry) {
+        // BOOT hold = done/connect
+        if (event.button == button_service::ButtonId::kAction &&
+            event.event == button_service::ButtonEvent::kLongPressStart) {
+            // Connect with entered password
+            if (!s_password_ssid.empty() && !s_password_buf.empty()) {
+                wifi_service::ConnectToNetwork(s_password_ssid, s_password_buf);
+                s_connecting = true;
+            }
+            SwitchToScreen(Screen::kNetworks);
+            return RefreshDisplay("conn start");
+        }
+        // SELECT click = add current char
+        if (event.button == button_service::ButtonId::kFunction &&
+            event.event == button_service::ButtonEvent::kSingleClick) {
+            s_password_buf += kPasswordAlphabet[s_password_scroll_idx];
+            return RefreshDisplay("pw char");
+        }
+        // SELECT hold = cancel back to networks
+        if (event.button == button_service::ButtonId::kFunction &&
+            event.event == button_service::ButtonEvent::kLongPressStart) {
+            SwitchToScreen(Screen::kNetworks);
+            return RefreshDisplay("pw cancel");
+        }
+        // UP/DOWN = scroll through alphabet
+        if (event.event == button_service::ButtonEvent::kSingleClick) {
+            if (event.button == button_service::ButtonId::kUp) {
+                s_password_scroll_idx = (s_password_scroll_idx - 1 + kPasswordAlphabetLen) % kPasswordAlphabetLen;
+                return RefreshDisplay("pw up");
+            }
+            if (event.button == button_service::ButtonId::kDown) {
+                s_password_scroll_idx = (s_password_scroll_idx + 1) % kPasswordAlphabetLen;
+                return RefreshDisplay("pw down");
+            }
+        }
+        return;
+    }
 
     // --- AI Chat: walkie-talkie recording via BOOT ---
     if (s_current_screen == Screen::kAiChat) {
         if (event.button == button_service::ButtonId::kAction) {
             if (event.event == button_service::ButtonEvent::kPressDown) {
-                // Start recording
                 ai_chat_service::StartRecording();
                 s_status.ai_state = ai_chat_service::State::kRecording;
                 return RefreshDisplay("rec start");
             }
             if (event.event == button_service::ButtonEvent::kPressUp ||
                 event.event == button_service::ButtonEvent::kSingleClick) {
-                // Stop and send
                 ai_chat_service::StopAndSend();
                 s_status.ai_state = ai_chat_service::GetState();
                 return RefreshDisplay("rec stop");
@@ -347,16 +517,14 @@ static void OnButtonEvent(const button_service::ButtonEventInfo& event, void*) {
     if (event.button == button_service::ButtonId::kFunction) {
         // Long press = back to main menu from any screen
         if (event.event == button_service::ButtonEvent::kLongPressStart) {
-            s_status.ai_state = ai_chat_service::GetState();
-            s_status.ai_response = ai_chat_service::GetResponseText();
-            s_current_screen = Screen::kMainMenu;
-            s_menu_selection = 0;
-            display_service::SetScreenRenderer(DrawMainMenu, nullptr);
+            SwitchToScreen(Screen::kMainMenu);
             return RefreshDisplay("back to menu");
         }
         // Single click (release after short press)
         if (event.event == button_service::ButtonEvent::kSingleClick) {
             switch (s_current_screen) {
+            case Screen::kPasswordEntry:
+                return;
             case Screen::kMainMenu:
                 if (s_menu_selection == 0) {
                     SwitchToScreen(Screen::kAiChat);
@@ -369,16 +537,35 @@ static void OnButtonEvent(const button_service::ButtonEventInfo& event, void*) {
                     bool was = wifi_service::GetUiState().wifi_enabled;
                     wifi_service::SetWifiEnabled(!was);
                     ESP_LOGI(kTag, "Wi-Fi toggled %s", !was ? "ON" : "OFF");
-                } else {
+                } else if (s_wifi_selection == 1) {
                     bool was = wifi_service::GetUiState().access_point_mode;
                     wifi_service::SetAccessPointEnabled(!was);
                     ESP_LOGI(kTag, "AP toggled %s", !was ? "ON" : "OFF");
+                } else {
+                    // Enter network list
+                    SwitchToScreen(Screen::kNetworks);
                 }
-                return RefreshDisplay("toggle");
+                return RefreshDisplay("wifi action");
+            case Screen::kNetworks: {
+                // Connect to selected network
+                wifi_service::ScanSnapshot snap = wifi_service::GetScanSnapshot();
+                if (s_network_selection >= 0 && s_network_selection < (int)snap.networks.size()) {
+                    const auto& net = snap.networks[s_network_selection];
+                    if (net.IsOpen()) {
+                        wifi_service::ConnectToNetwork(net.ssid, "");
+                        s_connecting = true;
+                        // Stay on network screen; StatusTask will show connection result
+                        return RefreshDisplay("connecting open");
+                    } else {
+                        // Go to password entry
+                        s_password_ssid = net.ssid;
+                        SwitchToScreen(Screen::kPasswordEntry);
+                        return RefreshDisplay("password entry");
+                    }
+                }
+                return;
+            }
             case Screen::kAiChat:
-                // In AI Chat, SELECT click is mostly no-op (use BOOT for record,
-                // long press for back). However if displaying response, could
-                // trigger re-record with BOOT. Nothing for now.
                 return;
             }
             return;
@@ -394,8 +581,17 @@ static void OnButtonEvent(const button_service::ButtonEventInfo& event, void*) {
                 s_menu_selection = (s_menu_selection > 0) ? s_menu_selection - 1 : 1;
                 return RefreshDisplay("menu up");
             case Screen::kWifiSettings:
-                s_wifi_selection = (s_wifi_selection > 0) ? s_wifi_selection - 1 : 1;
+                s_wifi_selection = (s_wifi_selection > 0) ? s_wifi_selection - 1 : 2;
                 return RefreshDisplay("wifi up");
+            case Screen::kNetworks: {
+                wifi_service::ScanSnapshot snap = wifi_service::GetScanSnapshot();
+                if (!snap.networks.empty()) {
+                    int prev = s_network_selection;
+                    s_network_selection = (prev > 0) ? prev - 1 : (int)snap.networks.size() - 1;
+                    if (s_network_selection != prev) RefreshDisplay("net up");
+                }
+                return;
+            }
             default:
                 return;
             }
@@ -406,8 +602,17 @@ static void OnButtonEvent(const button_service::ButtonEventInfo& event, void*) {
                 s_menu_selection = (s_menu_selection < 1) ? s_menu_selection + 1 : 0;
                 return RefreshDisplay("menu down");
             case Screen::kWifiSettings:
-                s_wifi_selection = (s_wifi_selection < 1) ? s_wifi_selection + 1 : 0;
+                s_wifi_selection = (s_wifi_selection < 2) ? s_wifi_selection + 1 : 0;
                 return RefreshDisplay("wifi down");
+            case Screen::kNetworks: {
+                wifi_service::ScanSnapshot snap = wifi_service::GetScanSnapshot();
+                if (!snap.networks.empty()) {
+                    int prev = s_network_selection;
+                    s_network_selection = (prev + 1) % (int)snap.networks.size();
+                    if (s_network_selection != prev) RefreshDisplay("net down");
+                }
+                return;
+            }
             default:
                 return;
             }
@@ -421,7 +626,13 @@ static void OnButtonEvent(const button_service::ButtonEventInfo& event, void*) {
 
 static void StatusTask(void*) {
     while (true) {
-        // Poll AI Chat service (drives upload/response polling)
+        // Trigger network scan if requested
+        if (s_network_scan_requested && s_current_screen == Screen::kNetworks) {
+            s_network_scan_requested = false;
+            wifi_service::StartNetworkScan();
+        }
+
+        // Poll AI Chat service
         ai_chat_service::Poll();
 
         // Update live status from readings
@@ -437,19 +648,31 @@ static void StatusTask(void*) {
             s_status.wifi_connected = wifi.connected;
         }
 
-        // AI Chat state tracking (refresh display on change)
+        // AI Chat state tracking
         if (s_current_screen == Screen::kAiChat) {
             ai_chat_service::State st = ai_chat_service::GetState();
             if (st != s_prev_ai_state) {
                 s_prev_ai_state = st;
                 s_status.ai_state = st;
                 s_status.ai_response = ai_chat_service::GetResponseText();
-                // Refresh for upload/wait/display transitions
                 if (st == ai_chat_service::State::kUploading ||
                     st == ai_chat_service::State::kWaitingResponse ||
                     st == ai_chat_service::State::kDisplaying) {
                     display_service::RequestPartialRefresh("ai chat state");
                 }
+            }
+        }
+
+        // Networks screen: refresh when scan completes
+        if (s_current_screen == Screen::kNetworks) {
+            wifi_service::ScanSnapshot snap = wifi_service::GetScanSnapshot();
+            if ((snap.state == wifi_service::ScanState::kComplete ||
+                 snap.state == wifi_service::ScanState::kFailed) &&
+                snap.state != s_prev_scan_state) {
+                s_prev_scan_state = snap.state;
+                display_service::RequestPartialRefresh("scan done");
+            } else if (snap.state == wifi_service::ScanState::kRunning) {
+                s_prev_scan_state = wifi_service::ScanState::kRunning;
             }
         }
 
@@ -499,7 +722,7 @@ esp_err_t InitHardware() {
 namespace app {
 
 void Run() {
-    ESP_LOGI(kTag, "Booting with new UI (menu + walkie-talkie AI Chat)");
+    ESP_LOGI(kTag, "Booting with new UI (menu + walkie-talkie AI Chat + WiFi networks)");
     ESP_ERROR_CHECK(InitHardware());
 
     ESP_ERROR_CHECK(display_service::Init());
