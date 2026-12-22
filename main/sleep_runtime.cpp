@@ -15,6 +15,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "storage_service.h"
+#include "server_status_service.h"
 #include "timezone_service.h"
 #include "waveshare_board_config.h"
 #include "wifi_service.h"
@@ -142,6 +143,8 @@ void RestoreAfterLightSleep()
         wifi_service::HasSavedCredentials() || wifi_service::IsAccessPointMode()) {
         wifi_service::RecoverAfterLightSleep();
     }
+    // Network is allowed again: refresh the AI server indicator right away.
+    server_status_service::RequestProbe("wake");
     // The repaint is already done by RecoverAfterLightSleep(); no extra partial here, so
     // a wake does not produce a second panel drive in a row.
 }

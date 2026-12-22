@@ -14,6 +14,7 @@ idf_component_register(
         storage_service
         system_sound_service
         task_config
+        server_status_service
         timezone_service
         wifi_service
         ai_chat_service

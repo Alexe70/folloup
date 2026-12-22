@@ -23,6 +23,7 @@
 #include "rtc_time.h"
 #include "wifi_service.h"
 #include "sd_card.h"
+#include "server_status_service.h"
 #include "sleep_runtime.h"
 #include "storage_service.h"
 #include "timezone_service.h"
@@ -74,6 +75,7 @@ struct LiveStatus {
 };
 static LiveStatus s_status = {};
 static ai_chat_service::State s_prev_ai_state = ai_chat_service::State::kIdle;
+static server_status_service::Status s_prev_server_status = server_status_service::Status::kUnknown;
 
 // ---------------------------------------------------------------------------
 // Display helpers
@@ -214,6 +216,17 @@ static void DrawStatusLine(uint8_t* fb, int width) {
         std::snprintf(line, sizeof(line), "WiFi:%s", s_status.wifi_enabled ? "ON" : "OFF");
     }
     DrawText(fb, 4, 4, line, 1);
+
+    // Server reachability, centred: "AI+" when reachable, "AI-" when not.
+    {
+        const server_status_service::Status st = server_status_service::GetStatus();
+        const char* mark = server_status_service::StatusLabel(st);
+        int mark_w = static_cast<int>(std::strlen(mark)) * 6;
+        int mark_x = (width - mark_w) / 2;
+        if (mark_x > 140) {
+            DrawText(fb, mark_x, 4, mark, 1);
+        }
+    }
 
     std::snprintf(line, sizeof(line), "BAT %d%%", s_status.batt_percent);
     int text_w = static_cast<int>(std::strlen(line)) * 6;
@@ -708,6 +721,15 @@ static void StatusTask(void*) {
             }
         }
 
+        // Server reachability: repaint the status line when it changes.
+        {
+            const server_status_service::Status st = server_status_service::GetStatus();
+            if (st != s_prev_server_status) {
+                s_prev_server_status = st;
+                display_service::RequestPartialRefresh("server status");
+            }
+        }
+
         // Networks screen: refresh when scan completes
         if (s_current_screen == Screen::kNetworks) {
             wifi_service::ScanSnapshot snap = wifi_service::GetScanSnapshot();
@@ -761,6 +783,8 @@ esp_err_t InitHardware() {
 
     ESP_RETURN_ON_ERROR(sleep_runtime::Init(), kTag, "sleep init failed");
     (void)InitPowerManagement();
+
+    server_status_service::Init();
 
     return ESP_OK;
 }
