@@ -544,6 +544,8 @@ static void OnButtonEvent(const button_service::ButtonEventInfo& event, void*) {
                 s_status.ai_state = ai_chat_service::State::kRecording;
                 return RefreshDisplay("rec start");
             }
+            // A long release emits both kLongPressUp and kPressUp, so StopAndSend()
+            // may arrive twice; the state check inside makes the second call a no-op.
             if (event.event == button_service::ButtonEvent::kPressUp ||
                 event.event == button_service::ButtonEvent::kSingleClick ||
                 event.event == button_service::ButtonEvent::kLongPressUp) {
@@ -750,6 +752,9 @@ esp_err_t InitHardware() {
     wifi_service::Init();
     storage_service::Init();
     timezone_service::Init();
+    // Brings up esp_netif/lwIP and starts the saved Wi-Fi connection. Without this
+    // the first HTTP request fails with "Invalid mbox in getaddrinfo".
+    wifi_service::Start();
 
     ESP_RETURN_ON_ERROR(button_service::Init(), kTag, "button init failed");
     button_service::SetEventHandler(OnButtonEvent, nullptr);

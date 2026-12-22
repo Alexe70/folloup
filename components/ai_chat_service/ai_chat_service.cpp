@@ -1,5 +1,6 @@
 #include "ai_chat_service.h"
 
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "esp_timer.h"
 #include "waveshare_board.h"
 #include "waveshare_board_config.h"
+#include "wifi_service.h"
 
 #include "esp_http_client.h"
 
@@ -66,6 +68,10 @@ static TaskHandle_t s_recording_task = nullptr;
 static TaskHandle_t s_send_task = nullptr;
 static QueueHandle_t s_send_queue = nullptr;
 static std::mutex s_buffer_mutex;
+// The recording task owns its own lifetime: we never vTaskDelete() it from the
+// caller, because it may be holding s_buffer_mutex or blocked in ReadRaw().
+static std::atomic<bool> s_rec_run{false};
+static std::atomic<bool> s_rec_alive{false};
 
 // --- Forward declarations ---
 static AudioCodec* EnsureCodec();
@@ -114,6 +120,10 @@ void Poll() {
 }
 
 void StartRecording() {
+    if (s_state == State::kUploading || s_state == State::kWaitingResponse) {
+        ESP_LOGW(kTag, "StartRecording ignored: busy (state=%d)", (int)s_state);
+        return;
+    }
     AudioCodec* codec = EnsureCodec();
     if (codec == nullptr) return;
 
@@ -123,11 +133,13 @@ void StartRecording() {
     s_state = State::kRecording;
 
     // Spawn a task that reads I2S samples as they arrive
+    s_rec_run = true;
+    s_rec_alive = true;
     xTaskCreate(RecordingTaskFunc, "rec_read", 4096, nullptr, 10, &s_recording_task);
 
     if (s_send_queue == nullptr) {
         s_send_queue = xQueueCreate(2, sizeof(int));
-        xTaskCreate(SendWorkerTask, "send_worker", 4096, nullptr, 10, &s_send_task);
+        xTaskCreate(SendWorkerTask, "send_worker", 8192, nullptr, 10, &s_send_task);
     }
 
     ESP_LOGI(kTag, "Recording started (walkie-talkie)");
@@ -139,15 +151,21 @@ void StopAndSend() {
         return;
     }
 
+    // Mark as in-flight BEFORE anything else: a duplicate release event must not
+    // restart the upload while the worker is still working.
+    s_state = State::kUploading;
+
+    // Ask the recording task to finish on its own and wait for the flag, so it
+    // can never be killed while holding s_buffer_mutex.
+    s_rec_run = false;
+    while (s_rec_alive) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    s_recording_task = nullptr;
+
     AudioCodec* codec = EnsureCodec();
     if (codec != nullptr) {
         codec->EnableInput(false);
-    }
-
-    // Stop the recording reader task
-    if (s_recording_task != nullptr) {
-        vTaskDelete(s_recording_task);
-        s_recording_task = nullptr;
     }
 
     // Drain any remaining samples from I2S DMA
@@ -234,6 +252,7 @@ static std::string BuildWav() {
 static void RecordingTaskFunc(void* arg) {
     AudioCodec* codec = EnsureCodec();
     if (codec == nullptr) {
+        s_rec_alive = false;
         s_recording_task = nullptr;
         vTaskDelete(nullptr);
         return;
@@ -241,7 +260,7 @@ static void RecordingTaskFunc(void* arg) {
 
     int16_t buf[kReadChunkSamples];
 
-    while (true) {
+    while (s_rec_run) {
         int n = codec->ReadRaw(buf, kReadChunkSamples);
         if (n > 0) {
             std::lock_guard<std::mutex> lock(s_buffer_mutex);
@@ -255,6 +274,7 @@ static void RecordingTaskFunc(void* arg) {
         taskYIELD();
     }
 
+    s_rec_alive = false;
     s_recording_task = nullptr;
     vTaskDelete(nullptr);
 }
@@ -362,6 +382,15 @@ static bool CheckResponse(const std::string& json, std::string& out) {
 }
 
 static void UploadAndSend() {
+    // No network stack or no association: bail out before esp_http_client touches
+    // lwIP, otherwise getaddrinfo fails ("Invalid mbox") and the task crashes.
+    if (!wifi_service::IsConnected()) {
+        ESP_LOGW(kTag, "No Wi-Fi connection, aborting upload");
+        s_response_text = "No Wi-Fi";
+        s_state = State::kDisplaying;
+        return;
+    }
+
     std::string wav = BuildWav();
 
     if (IsSilence()) {
