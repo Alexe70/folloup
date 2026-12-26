@@ -1,0 +1,92 @@
+# folloup — правила для Cline
+
+## Что это за проект
+
+Прошивка «ИИ помощник» на **Waveshare ESP32-S3-ePaper-3.97** (ESP32-S3-WROOM-1-N16R8,
+8 MB octal PSRAM, 16 MB QIO flash, e-paper 3.97" 800x480, ES8311 кодек, AXP2101 PMIC).
+Стек: **ESP-IDF 6.1.1**, C++17, FreeRTOS, esp_lcd + кастомный epaper-драйвер.
+
+Текущая ветка — `test` (hardware-only ветка). Не путать с другими репозиториями в
+`projects/`: `esp32-eink-companion` — отдельный bring-up проект, `folloup-sticky` — upstream.
+
+## Архитектура
+
+- `main/app.cpp` — приложение: экраны (меню, Wi-Fi, ввод пароля, AI Chat), обработка
+  кнопок, `StatusTask`, `InitHardware()`, рендереры экранов (`Draw*Screen`).
+- `main/sleep_runtime.cpp` — сон: display sleep / light sleep, пробуждение, восстановление
+  периферии после сна.
+- `components/*` — каждый сервис в своём компоненте: `esp_err_t Init()`, `void Start()`
+  (если сервис запускает задачи), геттеры состояния.
+
+Ключевые компоненты:
+- `ai_chat_service` — запись с микрофона (I2S DMA в отдельной задаче), WAV, POST на
+  `http://ai.alexe70.ru:8446`, опрос результата, состояния kIdle/kRecording/kUploading/
+  kWaitingResponse/kDisplaying.
+- `server_status_service` — индикатор доступности AI-сервера, `GET /health` раз в 30 с,
+  **только вне light sleep и при поднятом Wi-Fi**.
+- `wifi_service` — Wi-Fi STA + captive portal; `Init()`, `Start()`, `IsConnected()`,
+  `GetUiState()`, `RecoverAfterLightSleep()`.
+- `device_sleep_service` — автомат сна, `GetSnapshot()` (стадия `kAwake`/`kDisplaySleeping`/
+  `kLightSleeping`), blocker-provider хуки.
+- `display_service` — владелец панели: renderer-колбэки, `RequestPartialRefresh()` /
+  `RequestFullRefresh()`, сон/пробуждение.
+- `audio_hal`, `epaper_panel`, `power_service`, `storage_service`, `timezone_service`,
+  `keyboard_ui`, `button_service`, `project_assets`.
+
+Правило: **новую логику класть в компонент, а не в `app.cpp`**. `app.cpp` — только
+оркестрация: порядок инициализации, маршрутизация событий, отрисовка экранов.
+
+## Жёсткие правила по коду
+
+1. **Порядок инициализации в `InitHardware()` важен.** Сейчас:
+   `wifi_service::Init(); storage_service::Init(); timezone_service::Init();`
+   `wifi_service::Start();` — без `Start()` не поднимается esp_netif/lwIP, и первый же
+   HTTP-запрос падает с `Invalid mbox in getaddrinfo`. Не переставлять и не удалять.
+2. **HTTP-запросы — только из задачи**, никогда из таймера/колбэка кнопок (lwIP assertion).
+   В `ai_chat_service` для этого постоянная `send_worker` задача + очередь.
+3. **Перед сетевым запросом проверять** `wifi_service::IsConnected()` (или
+   `wifi_service::GetUiState().connected`).
+4. **Никаких `vTaskDelete()` чужих задач**, если задача может держать мьютекс/быть в
+   blocking-read. Только кооперативная остановка через `std::atomic<bool>` + ожидание флага
+   (см. `s_rec_run` / `s_rec_alive` в `ai_chat_service.cpp`).
+5. **Состояние (`s_state`) выставлять до побочных действий**, чтобы повторное событие
+   (например `kLongPressUp` + `kPressUp`) не запускало операцию дважды.
+6. **Во сне не трогать сеть и периферию.** Любой фоновый опрос проверяет
+   `device_sleep_service::GetSnapshot().runtime.stage == Stage::kLightSleeping`.
+   После пробуждения — `RequestProbe("wake")` из `sleep_runtime::RestoreAfterLightSleep()`.
+7. Стеки задач: новые задачи с HTTP/JSON — не меньше 8192 words; I2S-чтение — 4096.
+8. Ресурсы: `esp_http_client_cleanup()`, `vQueueDelete`/`vTaskDelete(nullptr)` для своих,
+   никаких утечек `std::string` в горячем цикле.
+
+## Сборка и проверка
+
+**Сборку сам не запускай** — только по явной просьбе пользователя. Тогда:
+
+```bash
+. /home/alexe70/esp32/idf-6.1.1/export.sh
+idf.py build          # существующая папка build/ — новую не создавать
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+После правок в `sdkconfig.defaults` — убедиться, что опция реально попала в `sdkconfig`
+(`grep CONFIG_... sdkconfig`), иначе изменение ничего не значит.
+
+## Секреты и безопасность
+
+- `kDeviceToken` в `components/ai_chat_service/ai_chat_service.cpp` лежит **в репозитории**;
+  запросы идут по **HTTP**, а не HTTPS. Это известный долг. Новые секреты в код не добавлять:
+  только NVS или `Kconfig.projbuild`. Не логировать токены, не вставлять их в коммиты.
+- Не отправлять в сеть ничего, кроме `/health` и `/api/device/chat` на `ai.alexe70.ru:8446`.
+- Не публиковать нарушения лицензий/чужие ассеты.
+
+## Рабочие привычки в этом репозитории
+
+- `main/app.cpp.bak` — мусор, не трогать без просьбы (кандидат на удаление).
+- У `AGENTS.md` корня есть правило: `main/app_shell.cpp` считать оркестрационным слоем.
+  В текущей ветке файл называется `main/app.cpp` — применять то же правило к нему.
+- `docs/auto-sleep.md`, `docs/asset-generation.md`,
+  `docs/waveshare-epaper-hardware-spec.md` — читать перед изменением сна, ассетов и
+  работы с железом.
+- Коммиты: короткий заголовок в повелительном наклонении + тело, объясняющее *почему*.
+  Пуш — только по просьбе пользователя, ветка `test`.
+- Язык общения с пользователем — русский; комментарии в коде — английский.
