@@ -31,14 +31,20 @@ namespace {
 
 constexpr const char* kTag = "WifiService";
 constexpr const char* kNvsNamespace = "wifi";
-constexpr const char* kSsidKey = "ssid";
-constexpr const char* kPasswordKey = "password";
+constexpr const char* kSsidKey = "ssid";          // legacy single-network layout
+constexpr const char* kPasswordKey = "password";  // legacy single-network layout
+// JSON array of {"ssid","password"} objects, most recently used network first.
+constexpr const char* kNetworksKey = "networks";
+constexpr size_t kMaxSavedNetworks = 5;
 constexpr const char* kApUrl = "http://192.168.4.1";
 constexpr int kConnectTimeoutSec = 60;
 // Consecutive automatic reconnect attempts before the loop gives up and waits for the
 // user. Every attempt is a full radio stop/start/connect cycle, so out of range an
 // unbounded loop churns the radio -- and the battery -- forever without ever succeeding.
 constexpr int kMaxReconnectAttempts = 10;
+// Out of that shared budget each saved network gets this many attempts before the loop
+// moves on to the next one in the list.
+constexpr int kAttemptsPerNetwork = 3;
 // Safety net for a scan that never reports. esp_wifi_stop() and esp_wifi_connect() both
 // abort a running scan without delivering WIFI_EVENT_SCAN_DONE, and without this the
 // snapshot would latch at kRunning and silently swallow every later scan request.
@@ -107,7 +113,16 @@ std::string s_current_ssid;
 std::string s_ip_address;
 std::string s_ap_ssid;
 std::string s_ap_url = kApUrl;
-Credentials s_saved_credentials;
+struct SavedNetwork {
+    std::string ssid;
+    std::string password;
+};
+
+// Saved station networks in MRU order ([0] = last successful connection). The NVS key
+// kNetworksKey is the source of truth; this vector is its in-RAM mirror.
+std::vector<SavedNetwork> s_saved_networks;
+// Index into s_saved_networks of the network the automatic reconnect loop is trying.
+size_t s_saved_cursor = 0;
 Credentials s_active_credentials;
 ScanSnapshot s_scan_snapshot = {};
 std::mutex s_state_mutex;
@@ -155,7 +170,7 @@ UiState BuildUiStateLocked()
         .connected = s_connected,
         .access_point_mode = s_access_point_mode,
         .reconnecting = s_reconnecting,
-        .has_saved_credentials = s_saved_credentials.valid(),
+        .has_saved_credentials = !s_saved_networks.empty(),
         .ssid = s_current_ssid,
         .ip_address = s_ip_address,
         .ap_ssid = s_ap_ssid,
@@ -339,41 +354,106 @@ bool LoadString(nvs_handle_t handle, const char* key, std::string* out)
     return true;
 }
 
-void ReloadSavedCredentials()
+std::string JsonString(cJSON* root);  // defined below, with the portal helpers
+
+void LoadSavedNetworks()
 {
-    Credentials credentials = {};
+    std::vector<SavedNetwork> networks;
     nvs_handle_t handle = 0;
-    esp_err_t err = nvs_open(kNvsNamespace, NVS_READONLY, &handle);
+    const esp_err_t err = nvs_open(kNvsNamespace, NVS_READONLY, &handle);
     if (err == ESP_OK) {
-        LoadString(handle, kSsidKey, &credentials.ssid);
-        LoadString(handle, kPasswordKey, &credentials.password);
+        std::string json;
+        if (LoadString(handle, kNetworksKey, &json) && !json.empty()) {
+            cJSON* root = cJSON_Parse(json.c_str());
+            const cJSON* item = nullptr;
+            cJSON_ArrayForEach(item, root) {
+                if (!cJSON_IsObject(item) || networks.size() >= kMaxSavedNetworks) {
+                    continue;
+                }
+                const cJSON* ssid_item = cJSON_GetObjectItemCaseSensitive(item, "ssid");
+                const cJSON* password_item = cJSON_GetObjectItemCaseSensitive(item, "password");
+                if (!cJSON_IsString(ssid_item) || ssid_item->valuestring == nullptr ||
+                    ssid_item->valuestring[0] == '\0') {
+                    continue;
+                }
+                SavedNetwork network;
+                network.ssid = ssid_item->valuestring;
+                if (cJSON_IsString(password_item) && password_item->valuestring != nullptr) {
+                    network.password = password_item->valuestring;
+                }
+                networks.push_back(std::move(network));
+            }
+            cJSON_Delete(root);
+        } else {
+            // Legacy single-network layout: pick it up in RAM. PersistSavedNetworks() mirrors
+            // the head of the list back into those keys, so a downgrade still connects.
+            SavedNetwork legacy;
+            LoadString(handle, kSsidKey, &legacy.ssid);
+            LoadString(handle, kPasswordKey, &legacy.password);
+            if (!legacy.ssid.empty()) {
+                networks.push_back(std::move(legacy));
+            }
+        }
         nvs_close(handle);
     }
 
-    if (!credentials.valid()) {
-        credentials.ssid = CONFIG_FOLLOWUP_WIFI_STA_SSID;
-        credentials.password = CONFIG_FOLLOWUP_WIFI_STA_PASSWORD;
+    if (networks.empty() && CONFIG_FOLLOWUP_WIFI_STA_SSID[0] != '\0') {
+        networks.push_back(SavedNetwork{.ssid = CONFIG_FOLLOWUP_WIFI_STA_SSID,
+                                        .password = CONFIG_FOLLOWUP_WIFI_STA_PASSWORD});
     }
 
     std::lock_guard<std::mutex> lock(s_state_mutex);
-    s_saved_credentials = std::move(credentials);
-    if (!s_active_credentials.valid()) {
-        s_active_credentials = s_saved_credentials;
+    s_saved_networks = std::move(networks);
+    if (s_saved_cursor >= s_saved_networks.size()) {
+        s_saved_cursor = 0;
     }
 }
 
-bool SaveCredentials(const std::string& ssid, const std::string& password)
+bool PersistSavedNetworks(const std::vector<SavedNetwork>& networks)
 {
+    cJSON* root = cJSON_CreateArray();
+    if (root == nullptr) {
+        return false;
+    }
+    for (const SavedNetwork& network : networks) {
+        cJSON* item = cJSON_CreateObject();
+        if (item == nullptr) {
+            cJSON_Delete(root);
+            return false;
+        }
+        cJSON_AddStringToObject(item, "ssid", network.ssid.c_str());
+        cJSON_AddStringToObject(item, "password", network.password.c_str());
+        cJSON_AddItemToArray(root, item);
+    }
+    const std::string json = JsonString(root);
+    cJSON_Delete(root);
+
     nvs_handle_t handle = 0;
     esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &handle);
     if (err != ESP_OK) {
-        ESP_LOGE(kTag, "Failed to open NVS for Wi-Fi credentials: %s", esp_err_to_name(err));
+        ESP_LOGE(kTag, "Failed to open NVS for Wi-Fi networks: %s", esp_err_to_name(err));
         return false;
     }
 
-    err = nvs_set_str(handle, kSsidKey, ssid.c_str());
-    if (err == ESP_OK) {
-        err = nvs_set_str(handle, kPasswordKey, password.c_str());
+    err = nvs_set_str(handle, kNetworksKey, json.c_str());
+    if (err == ESP_OK && !networks.empty()) {
+        // Mirror the most recent network into the legacy keys so an older firmware still
+        // finds something to connect to after a downgrade.
+        err = nvs_set_str(handle, kSsidKey, networks.front().ssid.c_str());
+        if (err == ESP_OK) {
+            err = nvs_set_str(handle, kPasswordKey, networks.front().password.c_str());
+        }
+    }
+    if (err == ESP_OK && networks.empty()) {
+        // Nothing left: drop the legacy keys as well, otherwise a downgrade would
+        // resurrect the forgotten network.
+        for (const char* key : {kSsidKey, kPasswordKey}) {
+            const esp_err_t erase_err = nvs_erase_key(handle, key);
+            if (erase_err != ESP_OK && erase_err != ESP_ERR_NVS_NOT_FOUND) {
+                err = erase_err;
+                break;
+            }
+        }
     }
     if (err == ESP_OK) {
         err = nvs_commit(handle);
@@ -381,12 +461,40 @@ bool SaveCredentials(const std::string& ssid, const std::string& password)
     nvs_close(handle);
 
     if (err != ESP_OK) {
-        ESP_LOGE(kTag, "Failed to save Wi-Fi credentials: %s", esp_err_to_name(err));
+        ESP_LOGE(kTag, "Failed to persist Wi-Fi networks: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+// Adds or refreshes a network and moves it to the front (MRU). Persists the whole list.
+bool RememberNetwork(const std::string& ssid, const std::string& password)
+{
+    if (ssid.empty()) {
+        return false;
+    }
+
+    std::vector<SavedNetwork> networks;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        networks = s_saved_networks;
+    }
+
+    networks.erase(std::remove_if(networks.begin(), networks.end(),
+                                  [&ssid](const SavedNetwork& saved) { return saved.ssid == ssid; }),
+                   networks.end());
+    networks.insert(networks.begin(), SavedNetwork{.ssid = ssid, .password = password});
+    if (networks.size() > kMaxSavedNetworks) {
+        networks.resize(kMaxSavedNetworks);
+    }
+
+    if (!PersistSavedNetworks(networks)) {
         return false;
     }
 
     std::lock_guard<std::mutex> lock(s_state_mutex);
-    s_saved_credentials = Credentials{.ssid = ssid, .password = password};
+    s_saved_networks = std::move(networks);
+    s_saved_cursor = 0;
     return true;
 }
 
@@ -399,14 +507,11 @@ bool ClearCredentialsFromNvs()
         return false;
     }
 
-    err = nvs_erase_key(handle, kSsidKey);
-    if (err == ESP_ERR_NVS_NOT_FOUND) {
-        err = ESP_OK;
-    }
-    if (err == ESP_OK) {
-        esp_err_t password_err = nvs_erase_key(handle, kPasswordKey);
-        if (password_err != ESP_OK && password_err != ESP_ERR_NVS_NOT_FOUND) {
-            err = password_err;
+    for (const char* key : {kNetworksKey, kSsidKey, kPasswordKey}) {
+        const esp_err_t erase_err = nvs_erase_key(handle, key);
+        if (erase_err != ESP_OK && erase_err != ESP_ERR_NVS_NOT_FOUND) {
+            err = erase_err;
+            break;
         }
     }
     if (err == ESP_OK) {
@@ -420,13 +525,21 @@ bool ClearCredentialsFromNvs()
     }
 
     std::lock_guard<std::mutex> lock(s_state_mutex);
-    s_saved_credentials = {};
+    s_saved_networks.clear();
+    s_saved_cursor = 0;
     return true;
 }
 
 Credentials ResolveStationCredentialsLocked()
 {
-    return s_active_credentials.valid() ? s_active_credentials : s_saved_credentials;
+    if (s_active_credentials.valid()) {
+        return s_active_credentials;
+    }
+    if (s_saved_cursor < s_saved_networks.size()) {
+        return Credentials{.ssid = s_saved_networks[s_saved_cursor].ssid,
+                           .password = s_saved_networks[s_saved_cursor].password};
+    }
+    return {};
 }
 
 void UpdateAccessPointIdentity()
@@ -570,6 +683,11 @@ cJSON* BuildStatusJson(const UiState& ui_state, const ScanSnapshot* scan_snapsho
     cJSON_AddStringToObject(root, "ip_address", ui_state.ip_address.c_str());
     cJSON_AddStringToObject(root, "ap_ssid", ui_state.ap_ssid.c_str());
     cJSON_AddStringToObject(root, "ap_url", ui_state.ap_url.c_str());
+    // SSIDs only: the portal may show what the device remembers, never the passwords.
+    cJSON* saved_networks = cJSON_AddArrayToObject(root, "saved_networks");
+    for (const SavedNetworkInfo& saved : GetSavedNetworks()) {
+        cJSON_AddItemToArray(saved_networks, cJSON_CreateString(saved.ssid.c_str()));
+    }
     if (scan_snapshot != nullptr) {
         cJSON_AddBoolToObject(root, "scan_in_progress",
                               scan_snapshot->state == ScanState::kRunning);
@@ -1143,7 +1261,7 @@ void EnterAccessPointModeNow()
         return;
     }
 
-    ReloadSavedCredentials();
+    LoadSavedNetworks();
 
     Credentials credentials;
     {
@@ -1198,7 +1316,7 @@ void StartStationAttempt(bool allow_ap_fallback)
     CheckOrAbort(esp_timer_stop(s_ap_timeout_timer), "esp_timer_stop");
 
     InitializeStack();
-    ReloadSavedCredentials();
+    LoadSavedNetworks();
 
     if (!GetUiState().wifi_enabled) {
         StopWifiNow();
@@ -1347,6 +1465,7 @@ void DisconnectStationNow(bool clear_saved_credentials)
         s_active_credentials = {};
         s_persist_active_credentials_on_success = false;
         s_suppress_disconnect_event = false;
+        s_saved_cursor = 0;
     }
 
     if (clear_saved_credentials) {
@@ -1602,6 +1721,8 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
         bool attempts_exhausted = false;
         int attempt = 0;
         std::string reconnect_ssid;
+        std::string rotated_ssid;
+        size_t saved_count = 0;
         {
             std::lock_guard<std::mutex> lock(s_state_mutex);
             suppress = s_suppress_disconnect_event;
@@ -1609,6 +1730,7 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
                 s_connected = false;
                 s_ip_address.clear();
                 s_rssi = 0;
+                saved_count = s_saved_networks.size();
                 const Credentials credentials = ResolveStationCredentialsLocked();
                 const bool eligible = s_wifi_enabled && credentials.valid() &&
                                       !s_reconnecting && !s_reconnect_suspended;
@@ -1622,9 +1744,17 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
                     ++s_reconnect_attempts;
                     should_reconnect = true;
                     s_reconnecting = true;
+                    // Spend the shared budget in slices: once one saved network has had
+                    // kAttemptsPerNetwork attempts, move on to the next one in the list.
+                    if (s_saved_networks.size() > 1 &&
+                        (s_reconnect_attempts % kAttemptsPerNetwork) == 0) {
+                        s_active_credentials = {};
+                        s_saved_cursor = (s_saved_cursor + 1) % s_saved_networks.size();
+                        rotated_ssid = s_saved_networks[s_saved_cursor].ssid;
+                    }
                 }
                 attempt = s_reconnect_attempts;
-                reconnect_ssid = credentials.ssid;
+                reconnect_ssid = ResolveStationCredentialsLocked().ssid;
             }
         }
 
@@ -1636,11 +1766,15 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
                                            : "DISCONNECTED"));
             if (attempts_exhausted) {
                 ESP_LOGW(kTag,
-                         "Wi-Fi reconnect gave up after %d attempts to ssid=%s; waiting "
-                         "for a scan, connect or Wi-Fi toggle",
-                         kMaxReconnectAttempts,
+                         "Wi-Fi reconnect gave up after %d attempts across %u saved network(s) "
+                         "(last ssid=%s); waiting for a scan, connect or Wi-Fi toggle",
+                         kMaxReconnectAttempts, static_cast<unsigned>(saved_count),
                          reconnect_ssid.empty() ? "<unknown>" : reconnect_ssid.c_str());
             } else if (should_reconnect) {
+                if (!rotated_ssid.empty()) {
+                    ESP_LOGI(kTag, "Switching to next saved network ssid=%s (attempt %d/%d)",
+                             rotated_ssid.c_str(), attempt, kMaxReconnectAttempts);
+                }
                 ESP_LOGI(kTag,
                          "Wi-Fi disconnected; scheduling reconnect %d/%d to ssid=%s",
                          attempt, kMaxReconnectAttempts,
@@ -1683,16 +1817,27 @@ void HandleIpEvent(int32_t event_id, void* event_data)
         s_connected = true;
         s_ip_address = ip_address;
         s_rssi = rssi;
-        if (s_persist_active_credentials_on_success && s_active_credentials.valid()) {
+        s_saved_cursor = 0;
+        // Persist a user-initiated connect (save_on_success), and refresh the MRU order for
+        // networks the list already knows so the last working one stays first.
+        const bool known_network =
+            std::any_of(s_saved_networks.begin(), s_saved_networks.end(),
+                        [](const SavedNetwork& saved) {
+                            return saved.ssid == s_active_credentials.ssid &&
+                                   saved.password == s_active_credentials.password;
+                        });
+        if (s_active_credentials.valid() &&
+            (s_persist_active_credentials_on_success || known_network)) {
             credentials_to_persist = s_active_credentials;
             persist_credentials = true;
-            s_persist_active_credentials_on_success = false;
         }
+        s_persist_active_credentials_on_success = false;
     }
 
     if (persist_credentials) {
-        if (!SaveCredentials(credentials_to_persist.ssid, credentials_to_persist.password)) {
-            ESP_LOGW(kTag, "Connected but failed to persist Wi-Fi credentials");
+        if (!RememberNetwork(credentials_to_persist.ssid, credentials_to_persist.password)) {
+            ESP_LOGW(kTag, "Connected but failed to persist Wi-Fi network %s",
+                     credentials_to_persist.ssid.c_str());
         }
     }
 
@@ -1761,7 +1906,7 @@ esp_err_t Init()
         return ESP_ERR_NO_MEM;
     }
 
-    ReloadSavedCredentials();
+    LoadSavedNetworks();
     s_initialized = true;
     ESP_LOGI(kTag, "Wi-Fi service initialized");
     return ESP_OK;
@@ -1803,6 +1948,7 @@ void SetWifiEnabled(bool enabled)
         s_wifi_enabled = enabled;
         s_reconnect_attempts = 0;
         s_reconnect_suspended = false;
+        s_saved_cursor = 0;
     }
     QueueTransition(enabled ? TransitionRequest::kStart : TransitionRequest::kStopWifi);
 }
@@ -1817,6 +1963,7 @@ void SetAccessPointEnabled(bool enabled)
         }
         s_reconnect_attempts = 0;
         s_reconnect_suspended = false;
+        s_saved_cursor = 0;
     }
     QueueTransition(enabled ? TransitionRequest::kEnterAccessPoint
                             : TransitionRequest::kDisableAccessPoint);
@@ -1841,6 +1988,7 @@ bool ConnectToNetwork(const std::string& ssid, const std::string& password, bool
         s_current_ssid = ssid;
         s_reconnect_attempts = 0;
         s_reconnect_suspended = false;
+        s_saved_cursor = 0;
     }
 
     return QueueTransition(TransitionRequest::kStartStation);
@@ -1868,6 +2016,8 @@ bool StartNetworkScan()
             // Already scanning; that scan is the answer to this request.
             return true;
         }
+        // A scan counts as user intent: re-arm the reconnect loop from the top of the list.
+        s_saved_cursor = 0;
 
         // Preempt the reconnect loop only when we are NOT associated. A scan runs fine
         // against a live connection -- esp_wifi_scan_start is rejected for "connecting",
@@ -1914,6 +2064,46 @@ bool StartNetworkScan()
 bool ClearSavedCredentials()
 {
     return ClearCredentialsFromNvs();
+}
+
+std::vector<SavedNetworkInfo> GetSavedNetworks()
+{
+    std::lock_guard<std::mutex> lock(s_state_mutex);
+    std::vector<SavedNetworkInfo> result;
+    result.reserve(s_saved_networks.size());
+    for (const SavedNetwork& network : s_saved_networks) {
+        result.push_back(SavedNetworkInfo{.ssid = network.ssid,
+                                          .has_password = !network.password.empty()});
+    }
+    return result;
+}
+
+bool ForgetSavedNetwork(const std::string& ssid)
+{
+    std::vector<SavedNetwork> networks;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        networks = s_saved_networks;
+    }
+
+    const size_t before = networks.size();
+    networks.erase(std::remove_if(networks.begin(), networks.end(),
+                                  [&ssid](const SavedNetwork& saved) { return saved.ssid == ssid; }),
+                   networks.end());
+    if (networks.size() == before) {
+        return false;
+    }
+
+    if (!PersistSavedNetworks(networks)) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(s_state_mutex);
+    s_saved_networks = std::move(networks);
+    if (s_saved_cursor >= s_saved_networks.size()) {
+        s_saved_cursor = 0;
+    }
+    return true;
 }
 
 void RecoverAfterLightSleep()
@@ -2036,7 +2226,7 @@ bool IsBusy()
 bool HasSavedCredentials()
 {
     std::lock_guard<std::mutex> lock(s_state_mutex);
-    return s_saved_credentials.valid();
+    return !s_saved_networks.empty();
 }
 
 const char* StateName(State state)

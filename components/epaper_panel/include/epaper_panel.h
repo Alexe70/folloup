@@ -60,10 +60,16 @@ public:
     esp_err_t RefreshChangedRegion();
     esp_err_t RefreshPartialFullScreen();
     esp_err_t Sleep();
+    // Brings the panel back after Sleep() without a display update: re-inits the IC and
+    // seeds both RAM planes with the image already on the glass, so the screen does not
+    // flash. A later partial refresh then moves only the pixels that really change.
+    esp_err_t WakeQuiet();
     void Clear(bool white = true);
     void ResetMetrics();
 
     uint8_t* framebuffer() { return framebuffer_; }
+    // True when the rendered frame differs from the image last driven to the glass.
+    bool HasFrameDelta() const;
     const EpaperPanelMetrics& metrics() const { return metrics_; }
     EpaperPanelState state() const { return state_; }
     bool base_image_initialized() const { return base_image_initialized_; }

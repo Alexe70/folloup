@@ -39,9 +39,16 @@ CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE=n
 CONFIG_TINYUSB_MSC_ENABLED=y
 CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
 
-# Auto-sleep demo defaults for hardware validation.
-CONFIG_FOLLOWUP_AUTO_SLEEP_DISPLAY_SLEEP_TIMEOUT_SECONDS=180
-CONFIG_FOLLOWUP_AUTO_SLEEP_LIGHT_SLEEP_TIMEOUT_SECONDS=1800
+# Auto-sleep timeouts: bench values for the hardware-only branch. Read by
+# sleep_runtime::Init() and applied through device_sleep_service::ApplySettings().
+CONFIG_FOLLOWUP_AUTO_SLEEP_DISPLAY_SLEEP_TIMEOUT_SECONDS=15
+CONFIG_FOLLOWUP_AUTO_SLEEP_LIGHT_SLEEP_TIMEOUT_SECONDS=60
+
+# TCP buffers: the default 5760-byte send window caps uploads to ~24 KB/s on the
+# ~230 ms RTT path to the AI server, which made 160+ KB audio uploads miss the
+# client timeout. 16 KB keeps a 5 s recording well inside the budget.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
+CONFIG_LWIP_TCP_WND_DEFAULT=16384
 
 # Wi-Fi and clock-sync demo defaults. Runtime NVS settings take precedence over
 # these built-in station credentials.

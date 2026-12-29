@@ -42,6 +42,11 @@ struct ScanSnapshot {
     esp_err_t last_error = ESP_OK;
 };
 
+struct SavedNetworkInfo {
+    std::string ssid;
+    bool has_password = false;
+};
+
 struct UiState {
     bool wifi_enabled = true;
     bool connected = false;
@@ -83,6 +88,15 @@ bool ConnectToNetwork(const std::string& ssid, const std::string& password,
 bool DisconnectFromNetwork(bool clear_saved_credentials = true);
 bool StartNetworkScan();
 bool ClearSavedCredentials();
+
+// Saved station networks in MRU order (most recently connected first). Passwords are
+// never exposed.
+std::vector<SavedNetworkInfo> GetSavedNetworks();
+
+// Drop one saved network. Returns true when it was in the list and the change was
+// persisted.
+bool ForgetSavedNetwork(const std::string& ssid);
+
 void RecoverAfterLightSleep();
 
 UiState GetUiState();

@@ -322,6 +322,41 @@ esp_err_t EpaperPanel::RefreshChangedRegion()
     return RefreshPartialFullScreen();
 }
 
+bool EpaperPanel::HasFrameDelta() const
+{
+    if (framebuffer_ == nullptr || previous_framebuffer_ == nullptr) {
+        return true;
+    }
+    return memcmp(framebuffer_, previous_framebuffer_,
+                  static_cast<size_t>(config_.buffer_len)) != 0;
+}
+
+// After deep sleep the panel has to be re-initialised, but the glass still shows the last
+// driven image. Seeding both RAM planes with that image (instead of a new frame) keeps
+// the old/new comparison at zero difference, so no display update is needed and the
+// screen does not flash. The next partial refresh then works from the real content.
+esp_err_t EpaperPanel::WakeQuiet()
+{
+    if (framebuffer_ == nullptr || previous_framebuffer_ == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ResetMetrics();
+    ESP_RETURN_ON_ERROR(InitFull(false), kTag, "quiet wake init failed");
+    ESP_RETURN_ON_ERROR(SendCommand(0x24), kTag, "quiet wake 0x24 failed");
+    ESP_RETURN_ON_ERROR(WriteBytes(previous_framebuffer_, config_.buffer_len),
+                        kTag, "quiet wake 0x24 write failed");
+    ESP_RETURN_ON_ERROR(SendCommand(0x26), kTag, "quiet wake 0x26 failed");
+    ESP_RETURN_ON_ERROR(WriteBytes(previous_framebuffer_, config_.buffer_len),
+                        kTag, "quiet wake 0x26 write failed");
+
+    base_image_initialized_ = true;
+    wake_refresh_pending_ = false;
+    partial_refresh_count_ = 0;
+    state_ = EpaperPanelState::kActive;
+    return ESP_OK;
+}
+
 esp_err_t EpaperPanel::Sleep()
 {
     ESP_RETURN_ON_ERROR(SendCommand(0x10), kTag, "deep sleep command failed");

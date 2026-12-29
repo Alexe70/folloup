@@ -141,14 +141,22 @@ The build-time settings live under `Folloup Settings`:
 - `CONFIG_FOLLOWUP_AUTO_SLEEP_DISPLAY_SLEEP_TIMEOUT_SECONDS`
 - `CONFIG_FOLLOWUP_AUTO_SLEEP_LIGHT_SLEEP_TIMEOUT_SECONDS`
 
-Current defaults:
+These two options are the single source of truth for the sleep timeouts:
+`main/sleep_runtime.cpp` reads them in `sleep_runtime::Init()` and passes them to
+`device_sleep_service::ApplySettings()`. `device_sleep_service` itself stays
+Kconfig-agnostic; the `Settings` struct defaults are only a fallback for callers
+that never apply settings.
 
-- display sleep: `180 s` (3 minutes)
-- light sleep: `1800 s` (30 minutes)
+Current defaults (this branch runs short bench values):
+
+- display sleep: `15 s`
+- light sleep: `60 s`
 
 Set either timeout to `0` to disable that stage. When both stages are enabled,
 the light-sleep timeout must be greater than or equal to the display-sleep
-timeout.
+timeout; that invariant is enforced by a `static_assert` in
+`main/sleep_runtime.cpp`, because `ApplySettings()` rejection would otherwise
+propagate to `ESP_ERROR_CHECK()` at boot.
 
 ## Logging
 

@@ -82,9 +82,31 @@ CORE_TEXT = CDLL("/System/Library/Frameworks/CoreText.framework/CoreText")
 kCTFontOrientationHorizontal = 0
 kCGInterpolationNone = 1
 kCGImageAlphaNone = 0
-kAsciiFirst = 32
-kAsciiLast = 126
 kIdentityTransform = CGAffineTransform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def glyph_codepoints() -> list[int]:
+    """Code points baked into every font, sorted ascending.
+
+    Printable ASCII plus the Cyrillic block (Ё, А..я, ё) and the typographic
+    punctuation that Russian text tends to contain. The runtime looks glyphs up by
+    code point with a binary search, so the table may cover non-contiguous ranges.
+    """
+    ascii_codes = list(range(0x20, 0x7F))
+    cyrillic_codes = [0x0401] + list(range(0x0410, 0x0450)) + [0x0451]
+    punctuation_codes = [
+        0x00AB,  # «
+        0x00BB,  # »
+        0x2013,  # –
+        0x2014,  # —
+        0x2018,  # ‘
+        0x2019,  # ’
+        0x201C,  # “
+        0x201D,  # ”
+        0x2026,  # …
+        0x2116,  # №
+    ]
+    return sorted(ascii_codes + cyrillic_codes + punctuation_codes)
 
 CORE_GRAPHICS.CGDataProviderCreateWithFilename.argtypes = [c_char_p]
 CORE_GRAPHICS.CGDataProviderCreateWithFilename.restype = c_void_p
@@ -192,14 +214,18 @@ def load_font(spec: FontSpec) -> c_void_p:
     return ct_font
 
 
-def resolve_glyph(font: c_void_p, character: int) -> int:
+def resolve_glyph(font: c_void_p, character: int, warn_missing: bool = True) -> int:
     code_unit = c_uint16(character)
     glyph = c_uint16()
     ok = CORE_TEXT.CTFontGetGlyphsForCharacters(font, code_unit, glyph, 1)
     if ok:
         return glyph.value
     if character != ord("?"):
-        return resolve_glyph(font, ord("?"))
+        if warn_missing:
+            sys.stderr.write(
+                f"warning: font has no glyph for U+{character:04X}, falling back to '?'\n"
+            )
+        return resolve_glyph(font, ord("?"), warn_missing=False)
     raise FontGenError("font is missing fallback glyph '?'")
 
 
@@ -331,7 +357,7 @@ def emit_byte_array(values: list[int], indent: str) -> str:
 
 def generate_source(specs: list[FontSpec]) -> str:
     out = [
-        '#include "generated_epaper_fonts.h"',
+        '#include "keyboard_ui/generated_epaper_fonts.h"',
         "",
         "namespace epaper_fonts {",
         "",
@@ -346,13 +372,15 @@ def generate_source(specs: list[FontSpec]) -> str:
 
         all_bitmap_bytes: list[int] = []
         glyph_lines: list[str] = []
-        for code in range(kAsciiFirst, kAsciiLast + 1):
+        codepoints = glyph_codepoints()
+        for code in codepoints:
             glyph = render_glyph(font, code)
             offset = len(all_bitmap_bytes)
             all_bitmap_bytes.extend(glyph.bitmap)
             glyph_lines.append(
-                "    { %5u, %4u, %3u, %3u, %4d, %4d, %3u },"
+                "    { 0x%04X, %5u, %4u, %3u, %3u, %4d, %4d, %3u },"
                 % (
+                    code,
                     offset,
                     len(glyph.bitmap),
                     glyph.width,
@@ -382,8 +410,7 @@ def generate_source(specs: list[FontSpec]) -> str:
                 "",
                 f"const epaper_font::BitmapFont {spec.symbol} = {{",
                 f'    "{spec.symbol}",',
-                f"    {kAsciiFirst},",
-                f"    {kAsciiLast},",
+                f"    {len(codepoints)},",
                 f"    {line_height},",
                 f"    {ascent},",
                 f"    {spec.symbol}_glyphs,",

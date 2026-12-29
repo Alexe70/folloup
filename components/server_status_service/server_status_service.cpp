@@ -27,9 +27,12 @@ std::atomic<bool> s_probe_requested{false};
 std::atomic<bool> s_started{false};
 TaskHandle_t s_task = nullptr;
 
+// Probing only makes sense with the screen on: the indicator lives in the status line.
+// Traffic while the device is heading into sleep also makes the modem reject
+// esp_light_sleep_start() (ESP_ERR_SLEEP_REJECT), which costs a whole extra wake cycle.
 bool IsAsleep() {
     const auto snapshot = device_sleep_service::GetSnapshot();
-    return snapshot.runtime.stage == device_sleep_service::Stage::kLightSleeping;
+    return snapshot.runtime.stage != device_sleep_service::Stage::kAwake;
 }
 
 Status ProbeOnce() {

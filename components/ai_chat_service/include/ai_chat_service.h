@@ -7,7 +7,7 @@
 namespace ai_chat_service {
 
 // Max recording duration in milliseconds (safety limit for walkie-talkie mode)
-constexpr int kMaxRecordMs = 10000;
+constexpr int kMaxRecordMs = 7000;
 
 // States
 enum class State {
@@ -30,7 +30,10 @@ void StartRecording();
 void StopAndSend();
 
 // Returns the response text (if any) since last interaction.
-const std::string& GetResponseText();
+std::string GetResponseText();
+
+// Progress of the in-flight upload (0..100), for the "Sending..." screen.
+int GetUploadProgressPercent();
 
 }  // namespace ai_chat_service
 

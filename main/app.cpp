@@ -2,6 +2,9 @@
 #include <cstdio>
 #include <cstring>
 
+#include <string>
+#include <vector>
+
 #include "app.h"
 #include "ai_chat_service.h"
 #include "button_service.h"
@@ -15,9 +18,12 @@
 #include "esp_pm.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "design_tokens.h"
+#include "keyboard_ui/bitmap_font.h"
 #include "keyboard_ui/keyboard.h"
 #include "keyboard_ui/keyboard_controller.h"
 #include "keyboard_ui/password_input.h"
+#include "keyboard_ui/render_utils.h"
 #include "nvs_flash.h"
 #include "power_service.h"
 #include "rtc_time.h"
@@ -75,6 +81,7 @@ struct LiveStatus {
 };
 static LiveStatus s_status = {};
 static ai_chat_service::State s_prev_ai_state = ai_chat_service::State::kIdle;
+static int s_prev_upload_step = -1;
 static server_status_service::Status s_prev_server_status = server_status_service::Status::kUnknown;
 
 // ---------------------------------------------------------------------------
@@ -124,7 +131,7 @@ static keyboard_ui::KeyboardActionResult KeyboardActivateSelection() {
 constexpr int kLineHeight = 26;
 
 // 5x7 font
-struct Glyph { char ch; uint8_t rows[7]; };
+struct Glyph { uint32_t ch; uint8_t rows[7]; };
 constexpr Glyph kGlyphs[] = {
     {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
     {'%', {0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13}},
@@ -169,16 +176,52 @@ constexpr Glyph kGlyphs[] = {
     {'X', {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}},
     {'Y', {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}},
     {'Z', {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}},
+    // Cyrillic uppercase (Ё and А..Я). Lowercase maps to these, like the Latin letters.
+    {0x0401, {0x0A, 0x1F, 0x10, 0x1E, 0x10, 0x10, 0x1F}},  // Ё
+    {0x0410, {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},  // А
+    {0x0411, {0x1F, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E}},  // Б
+    {0x0412, {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},  // В
+    {0x0413, {0x1F, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10}},  // Г
+    {0x0414, {0x0E, 0x09, 0x09, 0x09, 0x09, 0x1F, 0x11}},  // Д
+    {0x0415, {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}},  // Е
+    {0x0416, {0x15, 0x0E, 0x04, 0x04, 0x04, 0x0E, 0x15}},  // Ж
+    {0x0417, {0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E}},  // З
+    {0x0418, {0x11, 0x11, 0x13, 0x15, 0x19, 0x11, 0x11}},  // И
+    {0x0419, {0x0E, 0x11, 0x11, 0x13, 0x15, 0x19, 0x11}},  // Й
+    {0x041A, {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}},  // К
+    {0x041B, {0x0E, 0x09, 0x09, 0x09, 0x09, 0x09, 0x11}},  // Л
+    {0x041C, {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11}},  // М
+    {0x041D, {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},  // Н
+    {0x041E, {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}},  // О
+    {0x041F, {0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11}},  // П
+    {0x0420, {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}},  // Р
+    {0x0421, {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}},  // С
+    {0x0422, {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}},  // Т
+    {0x0423, {0x11, 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04}},  // У
+    {0x0424, {0x04, 0x0E, 0x15, 0x15, 0x15, 0x0E, 0x04}},  // Ф
+    {0x0425, {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}},  // Х
+    {0x0426, {0x11, 0x11, 0x11, 0x11, 0x11, 0x1F, 0x01}},  // Ц
+    {0x0427, {0x11, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x01}},  // Ч
+    {0x0428, {0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x1F}},  // Ш
+    {0x0429, {0x15, 0x15, 0x15, 0x15, 0x15, 0x1F, 0x01}},  // Щ
+    {0x042A, {0x18, 0x08, 0x08, 0x0E, 0x09, 0x09, 0x0E}},  // Ъ
+    {0x042B, {0x11, 0x11, 0x11, 0x1D, 0x15, 0x15, 0x1D}},  // Ы
+    {0x042C, {0x10, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x1E}},  // Ь
+    {0x042D, {0x0E, 0x11, 0x01, 0x07, 0x01, 0x11, 0x0E}},  // Э
+    {0x042E, {0x12, 0x15, 0x15, 0x15, 0x15, 0x15, 0x12}},  // Ю
+    {0x042F, {0x0F, 0x11, 0x11, 0x0F, 0x05, 0x09, 0x11}},  // Я
 };
 
-const uint8_t* GlyphFor(char c) {
-    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-    for (const Glyph& g : kGlyphs) if (g.ch == c) return g.rows;
+const uint8_t* GlyphFor(uint32_t cp) {
+    if (cp >= 'a' && cp <= 'z') cp = cp - 'a' + 'A';
+    if (cp >= 0x0430 && cp <= 0x044F) cp = cp - 0x0430 + 0x0410;  // а..я -> А..Я
+    if (cp == 0x0451) cp = 0x0401;                                // ё -> Ё
+    for (const Glyph& g : kGlyphs) if (g.ch == cp) return g.rows;
     return kGlyphs[0].rows;
 }
 
-void DrawGlyph(uint8_t* fb, int x, int y, char c, int scale) {
-    const uint8_t* rows = GlyphFor(c);
+void DrawGlyph(uint8_t* fb, int x, int y, uint32_t cp, int scale) {
+    const uint8_t* rows = GlyphFor(cp);
     const int w = display_service::PortraitWidth();
     const int h = display_service::PortraitHeight();
     for (int ry = 0; ry < 7; ++ry) {
@@ -200,9 +243,13 @@ void DrawGlyph(uint8_t* fb, int x, int y, char c, int scale) {
 }
 
 void DrawText(uint8_t* fb, int x, int y, const char* text, int scale = 2) {
-    for (const char* p = text; *p; ++p) {
+    const std::string_view view(text);
+    size_t index = 0;
+    while (index < view.size()) {
+        const uint32_t cp = epaper_font::DecodeUtf8(view, index);
+        if (cp == 0) break;
         if (x + 6 * scale > display_service::PortraitWidth()) break;
-        DrawGlyph(fb, x, y, *p, scale);
+        DrawGlyph(fb, x, y, cp, scale);
         x += 6 * scale;
     }
 }
@@ -276,8 +323,9 @@ static void DrawWifiSettings(uint8_t* fb, int width, int height, void*) {
     DrawText(fb, 24, y, line);
     y += kLineHeight;
 
-    std::snprintf(line, sizeof(line), "%s Networks",
-                  s_wifi_selection == 2 ? ">" : " ");
+    std::snprintf(line, sizeof(line), "%s Networks (%d saved)",
+                  s_wifi_selection == 2 ? ">" : " ",
+                  static_cast<int>(wifi_service::GetSavedNetworks().size()));
     DrawText(fb, 24, y, line);
     y += kLineHeight;
 
@@ -287,11 +335,22 @@ static void DrawWifiSettings(uint8_t* fb, int width, int height, void*) {
     DrawText(fb, 24, y, "SELECT hold: back", 1);
 }
 
+static bool IsSavedNetwork(const std::vector<wifi_service::SavedNetworkInfo>& saved,
+                           const std::string& ssid) {
+    for (const auto& entry : saved) {
+        if (entry.ssid == ssid) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void DrawNetworksScreen(uint8_t* fb, int width, int height, void*) {
     std::memset(fb, 0xFF, static_cast<size_t>(width) * height / 8);
     DrawStatusLine(fb, width);
 
     wifi_service::ScanSnapshot snap = wifi_service::GetScanSnapshot();
+    const std::vector<wifi_service::SavedNetworkInfo> saved = wifi_service::GetSavedNetworks();
     char line[128];
     int y = 40;
 
@@ -322,14 +381,15 @@ static void DrawNetworksScreen(uint8_t* fb, int width, int height, void*) {
             char prefix = (i == s_network_selection) ? '>' : ' ';
             int rssi = snap.networks[i].rssi;
             bool open = snap.networks[i].IsOpen();
-            std::snprintf(line, sizeof(line), "%c %s [%d]%s",
-                          prefix, snap.networks[i].ssid.c_str(),
+            const char* saved_mark = IsSavedNetwork(saved, snap.networks[i].ssid) ? "*" : " ";
+            std::snprintf(line, sizeof(line), "%c %s %s [%d]%s",
+                          prefix, saved_mark, snap.networks[i].ssid.c_str(),
                           rssi, open ? " OPEN" : "");
             DrawText(fb, 24, y, line, 1);
             y += kLineHeight;
         }
         y = height - 24;
-        DrawText(fb, 24, y, "SELECT: connect", 1);
+        DrawText(fb, 24, y, "SELECT: connect  (* = saved)", 1);
     }
 }
 
@@ -369,7 +429,6 @@ static void DrawAiChatScreen(uint8_t* fb, int width, int height, void*) {
     std::memset(fb, 0xFF, static_cast<size_t>(width) * height / 8);
     DrawStatusLine(fb, width);
 
-    char line[256];
     int y = 40;
     DrawText(fb, 24, y, "AI Chat", 3);
     y += 48;
@@ -387,9 +446,13 @@ static void DrawAiChatScreen(uint8_t* fb, int width, int height, void*) {
         DrawText(fb, 24, y, "Release BOOT to send", 1);
         break;
 
-    case ai_chat_service::State::kUploading:
-        DrawText(fb, 24, y, "Sending...", 2);
+    case ai_chat_service::State::kUploading: {
+        char line[32];
+        std::snprintf(line, sizeof(line), "Sending... %d%%",
+                      ai_chat_service::GetUploadProgressPercent());
+        DrawText(fb, 24, y, line, 2);
         break;
+    }
 
     case ai_chat_service::State::kWaitingResponse:
         DrawText(fb, 24, y, "Waiting...", 2);
@@ -401,27 +464,23 @@ static void DrawAiChatScreen(uint8_t* fb, int width, int height, void*) {
         DrawText(fb, 24, y, "Response:", 2);
         y += 28;
         if (!s_status.ai_response.empty()) {
-            const char* p = s_status.ai_response.c_str();
-            int col = 0;
-            char word[64];
-            int wi = 0;
-            while (*p && y < height - 32) {
-                if (*p == ' ' || *p == '\n') {
-                    word[wi] = '\0';
-                    if (col + wi > 38 && col > 0) { y += kLineHeight; col = 0; }
-                    DrawText(fb, 24 + col * 6, y, word, 1);
-                    col += wi + 1;
-                    wi = 0;
-                    if (*p == '\n') { y += kLineHeight; col = 0; }
-                } else if (wi < 62) {
-                    word[wi++] = *p;
+            // The response arrives in Russian, so it is rendered with the Inter bitmap
+            // font (Cyrillic glyphs included) instead of the ASCII-only 5x7 font.
+            constexpr int kTextX = 24;
+            constexpr design::TypographyRole kResponseRole = design::TypographyRole::kBody;
+            const int line_height = keyboard_ui::LineHeight(kResponseRole);
+            const int footer_top = height - 40;
+            const std::vector<std::string> lines = keyboard_ui::WrapTextToWidth(
+                kResponseRole, s_status.ai_response, width - kTextX * 2);
+            for (const std::string& line : lines) {
+                if (y + line_height > footer_top) {
+                    break;
                 }
-                ++p;
-            }
-            if (wi > 0) {
-                word[wi] = '\0';
-                if (col + wi > 38 && col > 0) y += kLineHeight;
-                DrawText(fb, 24, y, word, 1);
+                keyboard_ui::DrawTypographyText(fb, display_service::RawWidth(),
+                                                display_service::RawHeight(), width, height,
+                                                kTextX, y, line, kResponseRole,
+                                                design::color::kBlack);
+                y += line_height;
             }
         }
         y = height - 32;
@@ -554,7 +613,9 @@ static void OnButtonEvent(const button_service::ButtonEventInfo& event, void*) {
         if (event.button == button_service::ButtonId::kAction) {
             if (event.event == button_service::ButtonEvent::kPressDown) {
                 ai_chat_service::StartRecording();
-                s_status.ai_state = ai_chat_service::State::kRecording;
+                // StartRecording() may refuse (busy): show the real service state
+                // instead of a hardcoded "Recording" that could stick forever.
+                s_status.ai_state = ai_chat_service::GetState();
                 return RefreshDisplay("rec start");
             }
             // A long release emits both kLongPressUp and kPressUp, so StopAndSend()
@@ -718,6 +779,16 @@ static void StatusTask(void*) {
                     st == ai_chat_service::State::kDisplaying) {
                     display_service::RequestPartialRefresh("ai chat state");
                 }
+            }
+            // Upload progress: repaint on every 10% step so a slow link still shows life.
+            if (st == ai_chat_service::State::kUploading) {
+                const int step = ai_chat_service::GetUploadProgressPercent() / 10;
+                if (step != s_prev_upload_step) {
+                    s_prev_upload_step = step;
+                    display_service::RequestPartialRefresh("upload progress");
+                }
+            } else {
+                s_prev_upload_step = -1;
             }
         }
 

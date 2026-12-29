@@ -49,13 +49,19 @@ should not require changing CMake.
 
 ## Embedded Bitmap Fonts
 
-Bitmap font generation is now compiled through `components/epaper_ui/`:
+Bitmap fonts are compiled through `components/keyboard_ui/`:
 
-- `components/epaper_ui/generated_epaper_fonts.cpp`
-- `components/epaper_ui/include/epaper_ui/generated_epaper_fonts.h`
+- `components/keyboard_ui/generated_epaper_fonts.cpp`
+- `components/keyboard_ui/include/keyboard_ui/generated_epaper_fonts.h`
 
 The current renderer uses the same Inter font sizes and weights expected by the
 ported `followup` design-token roles.
+
+Every font holds a code-point-sorted glyph table covering printable ASCII, the
+Cyrillic block (`Ё`, `А..я`, `ё`) and the common typographic punctuation
+(`«»`, dashes, quotes, `…`, `№`). `epaper_font::FindGlyph()` binary-searches that
+table by Unicode code point and the renderer decodes UTF-8, so no ASCII-only
+transliteration layer is needed.
 
 Regenerate the font source with `scripts/generate_epaper_fonts.py`, then keep
 the small public header in sync if new symbols are added.
@@ -92,7 +98,7 @@ Example:
 
 ```bash
 python3 scripts/generate_epaper_fonts.py \
-  --output components/epaper_ui/generated_epaper_fonts.cpp \
+  --output components/keyboard_ui/generated_epaper_fonts.cpp \
   fonts/Inter_18pt-SemiBold.ttf:kInter22SemiBold:22 \
   fonts/Inter_18pt-Bold.ttf:kInter22Bold:22 \
   fonts/Inter_18pt-Black.ttf:kInter22Black:22 \

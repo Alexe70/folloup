@@ -250,6 +250,14 @@ esp_err_t RenderAndDriveLocked(const RefreshRequest& refresh_request)
     EpaperPanel& panel = Panel();
     RenderActiveScreen(panel.framebuffer());
 
+    // Nothing on the glass would change: skip the panel drive entirely, so a repaint
+    // request that renders the same frame cannot flash the screen.
+    if (!panel.HasFrameDelta()) {
+        ESP_LOGI(kTag, "Render skipped: frame unchanged (mode=%s)",
+                 RefreshModeName(refresh_request.refresh_mode));
+        return ESP_OK;
+    }
+
     RefreshBusyGuard refresh_busy;
     esp_err_t err = ESP_OK;
     if (refresh_request.scope == RefreshScope::kRegion &&
@@ -565,6 +573,17 @@ esp_err_t WakeDisplay()
         return ESP_OK;
     }
 
+    EpaperPanel& panel = Panel();
+    RenderActiveScreen(panel.framebuffer());
+    if (!panel.HasFrameDelta()) {
+        // The frame is identical to what the glass already shows: bring the panel back
+        // without a display update so waking does not flash the screen.
+        ESP_RETURN_ON_ERROR(panel.WakeQuiet(), kTag, "display quiet wake failed");
+        s_display_sleeping = false;
+        ESP_LOGI(kTag, "Display woke without repaint");
+        return ESP_OK;
+    }
+
     ESP_RETURN_ON_ERROR(RenderAndDriveLocked(RefreshRequest{.refresh_mode = RefreshMode::kFull}),
                         kTag,
                         "display wake refresh failed");
@@ -580,6 +599,17 @@ esp_err_t RecoverAfterLightSleep()
     }
 
     std::lock_guard<std::mutex> lock(s_panel_mutex);
+    EpaperPanel& panel = Panel();
+    RenderActiveScreen(panel.framebuffer());
+    if (!panel.HasFrameDelta()) {
+        // Nothing changed while asleep: recover the panel quietly instead of forcing a
+        // full refresh, which would flash a screen whose content is already correct.
+        ESP_RETURN_ON_ERROR(panel.WakeQuiet(), kTag, "light-sleep quiet wake failed");
+        s_display_sleeping = false;
+        ESP_LOGI(kTag, "Display recovered after light sleep without repaint");
+        return ESP_OK;
+    }
+
     ESP_RETURN_ON_ERROR(RenderAndDriveLocked(RefreshRequest{.refresh_mode = RefreshMode::kFull}),
                         kTag,
                         "display light-sleep recovery refresh failed");
