@@ -20,6 +20,7 @@
 #include "wifi_service.h"
 
 #include "cJSON.h"
+#include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 
 namespace ai_chat_service {
@@ -27,7 +28,7 @@ namespace {
 
 constexpr const char* kTag = "AiChatService";
 
-constexpr const char* kBaseUrl = "http://ai.alexe70.ru:8446";
+constexpr const char* kBaseUrl = "https://ai.alexe70.ru:8446";
 constexpr const char* kDeviceToken = "d3v1c3_ch4t_t0k3n_2026";
 
 constexpr int kSampleRate = 16000;
@@ -60,9 +61,11 @@ constexpr int kUploadBudgetMs = 180000;
 // spent its budget and a second one would just double the wait.
 constexpr int kUploadRetryMaxElapsedMs = 20000;
 constexpr int kUploadAttempts = 2;
-constexpr int kPollHttpTimeoutMs = 5000;
+constexpr int kPollHttpTimeoutMs = 8000;
 constexpr int kPollIntervalMs = 1000;
-constexpr int kPollDeadlineMs = 60000;
+constexpr int kPollDeadlineMs = 90000;
+// The chat screen only fits a couple of exchanges, so a small ring is plenty.
+constexpr size_t kMaxHistoryEntries = 8;
 
 // WAV header for 8 kHz mono IMA ADPCM (format tag 0x11, 4 bits per sample)
 #pragma pack(push, 1)
@@ -97,6 +100,10 @@ struct HttpResp {
 // atomic: StopAndSend() claims the kRecording -> kUploading transition with a CAS.
 static std::atomic<State> s_state{State::kIdle};
 static std::string s_response_text;
+static std::string s_transcript_text;
+static std::vector<Exchange> s_history;  // finished exchanges, oldest first
+// Last status seen by the poll loop: logged only on change, the poll runs every second.
+static std::string s_prev_poll_status;
 static std::mutex s_text_mutex;
 static std::vector<int16_t> s_audio_buffer;
 static std::string s_last_task_id;
@@ -119,7 +126,7 @@ static AudioCodec* EnsureCodec();
 static void ClearState();
 static bool IsSilence();
 static std::string BuildMultipartBody();
-static void SetResponseText(std::string text);
+static void FinishInteraction(std::string response_text);
 static void UploadAndSend();
 static void PollResult();
 static void PollUntilDone();
@@ -161,8 +168,7 @@ void Poll() {
         if (codec != nullptr) {
             codec->EnableInput(false);
         }
-        SetResponseText("Mic error");
-        s_state = State::kDisplaying;
+        FinishInteraction("Mic error");
         return;
     }
     if (s_rec_start_us == 0) {
@@ -277,11 +283,47 @@ std::string GetResponseText() {
     return s_response_text;
 }
 
+std::string GetTranscriptText() {
+    std::lock_guard<std::mutex> lock(s_text_mutex);
+    return s_transcript_text;
+}
+
 int GetUploadProgressPercent() { return s_upload_percent.load(); }
 
-static void SetResponseText(std::string text) {
+std::vector<Exchange> GetHistory() {
     std::lock_guard<std::mutex> lock(s_text_mutex);
-    s_response_text = std::move(text);
+    return s_history;
+}
+
+// Archives the finished interaction and hands the result to the UI. Keeping this in one
+// place guarantees every terminal path lands in the history exactly once.
+static void FinishInteraction(std::string response_text) {
+    std::lock_guard<std::mutex> lock(s_text_mutex);
+    s_history.push_back(Exchange{s_transcript_text, response_text});
+    if (s_history.size() > kMaxHistoryEntries) {
+        s_history.erase(s_history.begin());
+    }
+    s_response_text = std::move(response_text);
+    s_state = State::kDisplaying;
+}
+
+// The poll loop runs once a second and repeats the same transcript until the answer is
+// ready, so only an actual change is worth a log line.
+static void MaybeSetTranscript(const std::string& transcript) {
+    std::lock_guard<std::mutex> lock(s_text_mutex);
+    if (s_transcript_text == transcript) {
+        return;
+    }
+    s_transcript_text = transcript;
+    ESP_LOGI(kTag, "Transcript: %u chars", static_cast<unsigned>(transcript.size()));
+}
+
+static void LogPollStatus(const std::string& status) {
+    if (status == s_prev_poll_status) {
+        return;
+    }
+    s_prev_poll_status = status;
+    ESP_LOGI(kTag, "Poll status: %s", status.c_str());
 }
 
 // --- Internal ---
@@ -302,6 +344,8 @@ static void ClearState() {
     s_rec_error = false;
     std::lock_guard<std::mutex> text_lock(s_text_mutex);
     s_response_text.clear();
+    s_transcript_text.clear();
+    s_prev_poll_status.clear();
 }
 
 static bool IsSilence() {
@@ -517,6 +561,7 @@ static HttpResp UploadBody(const std::string& url, const std::string& content_ty
     esp_http_client_config_t cfg = {};
     cfg.url = url.c_str();
     cfg.timeout_ms = kUploadIoTimeoutMs;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
@@ -581,6 +626,7 @@ static HttpResp HttpGet(const std::string& url, int timeout_ms) {
     cfg.event_handler = HttpEventHandler;
     cfg.user_data = &resp;
     cfg.timeout_ms = timeout_ms;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     esp_http_client_set_method(client, HTTP_METHOD_GET);
@@ -622,16 +668,14 @@ static void UploadAndSend() {
     // lwIP, otherwise getaddrinfo fails ("Invalid mbox") and the task crashes.
     if (!wifi_service::IsConnected()) {
         ESP_LOGW(kTag, "No Wi-Fi connection, aborting upload");
-        SetResponseText("No Wi-Fi");
-        s_state = State::kDisplaying;
+        FinishInteraction("No Wi-Fi");
         return;
     }
 
     // Check silence before building the (potentially ~320 KB) request body.
     if (IsSilence()) {
         ESP_LOGW(kTag, "Silence, skipping");
-        SetResponseText("No speech detected");
-        s_state = State::kDisplaying;
+        FinishInteraction("No speech detected");
         return;
     }
 
@@ -665,17 +709,15 @@ static void UploadAndSend() {
 
     if (resp.status != 200) {
         ESP_LOGE(kTag, "Upload HTTP %d", resp.status);
-        SetResponseText(resp.status == 0 ? "Network error"
-                                         : "Upload error " + std::to_string(resp.status));
-        s_state = State::kDisplaying;
+        FinishInteraction(resp.status == 0 ? "Network error"
+                                          : "Upload error " + std::to_string(resp.status));
         return;
     }
 
     std::string task_id;
     if (!ParseTaskId(resp.body, task_id)) {
         ESP_LOGE(kTag, "No task_id in: %.120s", resp.body.c_str());
-        SetResponseText("No task ID");
-        s_state = State::kDisplaying;
+        FinishInteraction("No task ID");
         return;
     }
     s_last_task_id = task_id;
@@ -688,8 +730,7 @@ static void UploadAndSend() {
 // still working on the task.
 static void PollResult() {
     if (s_last_task_id.empty()) {
-        SetResponseText("Empty task ID");
-        s_state = State::kDisplaying;
+        FinishInteraction("Empty task ID");
         return;
     }
 
@@ -707,32 +748,46 @@ static void PollResult() {
         return;
     }
     const std::string status = JsonString(root, "status");
-    const std::string text = JsonString(root, "response");
+    const std::string transcript = JsonString(root, "transcript");
+    const std::string response = JsonString(root, "response");
+    const std::string error_text = JsonString(root, "error");
+    const std::string detail = JsonString(root, "detail");  // FastAPI-style failures
     cJSON_Delete(root);
+    LogPollStatus(status);
 
-    // Non-terminal states reported by the server while the task is in flight.
+    // In-flight states reported by the server while the task is still being worked on.
+    // The transcript shows up as soon as the speech has been recognised (from "thinking").
     if (status == "queued" || status == "processing" ||
         status == "transcribing" || status == "thinking") {
+        if (!transcript.empty()) {
+            MaybeSetTranscript(transcript);
+        }
         return;
     }
 
-    if (!text.empty()) {
+    if (status == "completed" || status == "done") {
+        if (!transcript.empty()) {
+            MaybeSetTranscript(transcript);
+        }
         ESP_LOGI(kTag, "Got response (status=%s, %u chars)", status.c_str(),
-                 static_cast<unsigned>(text.size()));
-        ESP_LOGI(kTag, "Response text: %s", text.c_str());
-        SetResponseText(text);
-    } else if (status == "completed" || status == "done") {
-        SetResponseText("Response received");
-    } else if (status == "failed" || status == "error") {
-        ESP_LOGW(kTag, "Task failed: %.120s", resp.body.c_str());
-        SetResponseText("Server error");
-    } else {
-        // Unknown terminal state: surface it instead of pretending we have an answer.
-        ESP_LOGW(kTag, "Poll: unexpected status '%s'", status.c_str());
-        SetResponseText(status.empty() ? "Response received" : status);
+                 static_cast<unsigned>(response.size()));
+        FinishInteraction(response.empty() ? "Empty response" : response);
+        return;
     }
 
-    s_state = State::kDisplaying;
+    if (status == "failed" || status == "error") {
+        if (!transcript.empty()) {
+            MaybeSetTranscript(transcript);
+        }
+        ESP_LOGW(kTag, "Task failed: %.160s", resp.body.c_str());
+        const std::string& message = !error_text.empty() ? error_text : detail;
+        FinishInteraction(message.empty() ? "Server error" : message);
+        return;
+    }
+
+    // Unknown terminal state: surface it instead of pretending we have an answer.
+    ESP_LOGW(kTag, "Poll: unexpected status '%s'", status.c_str());
+    FinishInteraction(status.empty() ? "Response received" : status);
 }
 
 // Drives the poll loop from the send worker until the task reaches a terminal state
@@ -747,8 +802,7 @@ static void PollUntilDone() {
         }
         if (esp_timer_get_time() >= deadline_us) {
             ESP_LOGW(kTag, "Poll timeout after %d ms", kPollDeadlineMs);
-            SetResponseText("Timeout");
-            s_state = State::kDisplaying;
+            FinishInteraction("Timeout");
             return;
         }
         vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));

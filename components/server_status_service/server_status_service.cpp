@@ -5,6 +5,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 
@@ -16,11 +17,13 @@ namespace {
 
 constexpr const char* kTag = "ServerStatus";
 
-constexpr const char* kHealthUrl = "http://ai.alexe70.ru:8446/health";
-constexpr int kProbeTimeoutMs = 4000;
+constexpr const char* kHealthUrl = "https://ai.alexe70.ru:8446/health";
+constexpr int kProbeTimeoutMs = 8000;          // TLS handshake + DNS + RTT
 constexpr uint32_t kProbeIntervalMs = 30000;   // normal cadence while awake
 constexpr uint32_t kTaskTickMs = 1000;
-constexpr uint32_t kStackWords = 4096;
+// The TLS handshake and the ECDSA chain check run in this task's stack, because
+// esp_http_client_perform() does everything in the calling task.
+constexpr uint32_t kStackWords = 10240;
 
 std::atomic<Status> s_status{Status::kUnknown};
 std::atomic<bool> s_probe_requested{false};
@@ -39,6 +42,7 @@ Status ProbeOnce() {
     esp_http_client_config_t cfg = {};
     cfg.url = kHealthUrl;
     cfg.timeout_ms = kProbeTimeoutMs;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {

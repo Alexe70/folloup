@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <ctime>
 #include <cstdio>
 #include <cstring>
@@ -77,6 +78,8 @@ struct LiveStatus {
     bool wifi_connected = false;
     std::string wifi_ssid;
     ai_chat_service::State ai_state = ai_chat_service::State::kIdle;
+    std::vector<ai_chat_service::Exchange> ai_history;
+    std::string ai_transcript;
     std::string ai_response;
 };
 static LiveStatus s_status = {};
@@ -425,68 +428,185 @@ static void DrawPasswordEntryScreen(uint8_t* fb, int width, int height, void*) {
     keyboard_ui::DrawKeyboard(fb, width / 8, height, width, height, s_kb_state, style);
 }
 
+constexpr int kChatMarginX = 24;         // left/right margin of the conversation
+constexpr int kChatUserMaxWidth = 280;   // my text is narrower: it hugs the right margin
+constexpr int kChatAiMaxWidth = 360;     // the answer is wider and sits on the left
+constexpr int kChatGap = 12;             // vertical gap between two messages
+constexpr int kChatBubblePadX = 10;      // inner padding of my bubble
+constexpr int kChatBubblePadY = 6;
+constexpr int kChatBubbleRadius = 10;
+
+enum class ChatSide { kUser, kAi };
+
+// One message on the chat screen: pre-wrapped lines plus the geometry needed to place it.
+struct ChatBlock {
+    ChatSide side = ChatSide::kAi;
+    std::vector<std::string> lines;
+    int text_width = 0;  // widest line in pixels
+    int box_height = 0;  // lines * line height (+ bubble padding for my own messages)
+};
+
+// Wraps `text` for its side: my messages sit in a light bubble on the right, the answers
+// are plain text on the left. Russian arrives in UTF-8, so the Inter bitmap font (kBody)
+// is used instead of the ASCII-only 5x7 one.
+static ChatBlock MakeChatBlock(ChatSide side, const std::string& text) {
+    ChatBlock block;
+    block.side = side;
+    if (text.empty()) {
+        return block;
+    }
+    constexpr design::TypographyRole kRole = design::TypographyRole::kBody;
+    const int max_width =
+        side == ChatSide::kUser ? kChatUserMaxWidth : kChatAiMaxWidth;
+    block.lines = keyboard_ui::WrapTextToWidth(kRole, text, max_width);
+    for (const std::string& line : block.lines) {
+        block.text_width = std::max(block.text_width, keyboard_ui::MeasureText(kRole, line));
+    }
+    block.box_height = static_cast<int>(block.lines.size()) * keyboard_ui::LineHeight(kRole);
+    if (side == ChatSide::kUser) {
+        block.box_height += 2 * kChatBubblePadY;
+    }
+    return block;
+}
+
+// Draws one message at `y` (clipped at `bottom_limit`) and returns the y below it.
+static int DrawChatBlock(uint8_t* fb, int width, int height, int y, int bottom_limit,
+                         const ChatBlock& block) {
+    constexpr design::TypographyRole kRole = design::TypographyRole::kBody;
+    const int line_height = keyboard_ui::LineHeight(kRole);
+    if (block.lines.empty()) {
+        return y;
+    }
+    const bool user = block.side == ChatSide::kUser;
+    const int pad_x = user ? kChatBubblePadX : 0;
+    const int pad_y = user ? kChatBubblePadY : 0;
+
+    // A block that does not fit is clipped line by line, and its bubble shrinks with it.
+    int drawable = 0;
+    while (drawable < static_cast<int>(block.lines.size()) &&
+           y + pad_y + (drawable + 1) * line_height <= bottom_limit) {
+        ++drawable;
+    }
+    if (drawable == 0) {
+        return y;
+    }
+
+    if (user) {
+        const keyboard_ui::UiRect bubble = {
+            width - kChatMarginX - block.text_width - 2 * pad_x,
+            y,
+            block.text_width + 2 * pad_x,
+            drawable * line_height + 2 * pad_y,
+        };
+        keyboard_ui::FillRoundedPortraitRect(fb, display_service::RawWidth(),
+                                             display_service::RawHeight(), width, height,
+                                             bubble, kChatBubbleRadius,
+                                             design::color::kGrayLight);
+    }
+
+    int line_y = y + pad_y;
+    for (int i = 0; i < drawable; ++i) {
+        const std::string& line = block.lines[i];
+        int x = kChatMarginX;
+        if (user) {
+            x = width - kChatMarginX - pad_x - keyboard_ui::MeasureText(kRole, line);
+            x = std::max(x, kChatMarginX);  // a single word wider than the bubble
+        }
+        keyboard_ui::DrawTypographyText(fb, display_service::RawWidth(),
+                                        display_service::RawHeight(), width, height, x,
+                                        line_y, line, kRole, design::color::kBlack);
+        line_y += line_height;
+    }
+    return y + drawable * line_height + 2 * pad_y;
+}
+
 static void DrawAiChatScreen(uint8_t* fb, int width, int height, void*) {
     std::memset(fb, 0xFF, static_cast<size_t>(width) * height / 8);
     DrawStatusLine(fb, width);
+
+    const int bottom = height - 40;  // keep the status/hint lines clear
 
     int y = 40;
     DrawText(fb, 24, y, "AI Chat", 3);
     y += 48;
 
+    // Messages in chronological order. The in-flight transcript is not archived yet, so it
+    // is appended while waiting.
+    std::vector<ChatBlock> blocks;
+    const auto add_block = [&](ChatSide side, const std::string& text) {
+        if (text.empty()) {
+            return;
+        }
+        blocks.push_back(MakeChatBlock(side, text));
+    };
+    for (const ai_chat_service::Exchange& exchange : s_status.ai_history) {
+        add_block(ChatSide::kUser, exchange.transcript);
+        add_block(ChatSide::kAi, exchange.response);
+    }
+    if (s_status.ai_state == ai_chat_service::State::kWaitingResponse) {
+        add_block(ChatSide::kUser, s_status.ai_transcript);
+    } else if (s_status.ai_state == ai_chat_service::State::kDisplaying &&
+               s_status.ai_history.empty()) {
+        // Nothing archived yet (empty or trimmed history): show the plain text instead.
+        add_block(ChatSide::kAi, s_status.ai_response);
+    }
+
+    // There is no scrolling, so take as many newest messages as fit together with the gaps
+    // and drop the older ones whole. If even the newest message is too tall, it is clipped
+    // while drawing below.
+    const int space = bottom - y;
+    int used = 0;
+    size_t first = blocks.size();
+    while (first > 0) {
+        const int need =
+            blocks[first - 1].box_height + (first < blocks.size() ? kChatGap : 0);
+        if (used + need > space) {
+            break;
+        }
+        used += need;
+        --first;
+    }
+    if (first == blocks.size() && !blocks.empty()) {
+        first = blocks.size() - 1;
+    }
+
+    for (size_t index = first; index < blocks.size(); ++index) {
+        if (index > first) {
+            y += kChatGap;
+        }
+        y = DrawChatBlock(fb, width, height, y, bottom, blocks[index]);
+    }
+
+    // Status and hints always live on the same two lines at the bottom, so the history
+    // stays in place while the state changes.
+    const int footer_y = height - 32;
     switch (s_status.ai_state) {
     case ai_chat_service::State::kIdle:
-        DrawText(fb, 24, y, "Hold BOOT to speak", 2);
-        y += 28;
-        DrawText(fb, 24, y, "Release to send", 1);
+        DrawText(fb, 24, footer_y, "Hold BOOT to speak", 2);
+        DrawText(fb, 24, footer_y + kLineHeight, "Release to send", 1);
         break;
 
     case ai_chat_service::State::kRecording:
-        DrawText(fb, 24, y, "[Recording]", 3);
-        y += 48;
-        DrawText(fb, 24, y, "Release BOOT to send", 1);
+        DrawText(fb, 24, footer_y, "[Recording]", 2);
+        DrawText(fb, 24, footer_y + kLineHeight, "Release BOOT to send", 1);
         break;
 
     case ai_chat_service::State::kUploading: {
         char line[32];
         std::snprintf(line, sizeof(line), "Sending... %d%%",
                       ai_chat_service::GetUploadProgressPercent());
-        DrawText(fb, 24, y, line, 2);
+        DrawText(fb, 24, footer_y, line, 2);
         break;
     }
 
     case ai_chat_service::State::kWaitingResponse:
-        DrawText(fb, 24, y, "Waiting...", 2);
-        y += 28;
-        DrawText(fb, 24, y, "SELECT hold: back to menu", 1);
+        DrawText(fb, 24, footer_y, "Waiting...", 2);
+        DrawText(fb, 24, footer_y + kLineHeight, "SELECT hold: back to menu", 1);
         break;
 
     case ai_chat_service::State::kDisplaying:
-        DrawText(fb, 24, y, "Response:", 2);
-        y += 28;
-        if (!s_status.ai_response.empty()) {
-            // The response arrives in Russian, so it is rendered with the Inter bitmap
-            // font (Cyrillic glyphs included) instead of the ASCII-only 5x7 font.
-            constexpr int kTextX = 24;
-            constexpr design::TypographyRole kResponseRole = design::TypographyRole::kBody;
-            const int line_height = keyboard_ui::LineHeight(kResponseRole);
-            const int footer_top = height - 40;
-            const std::vector<std::string> lines = keyboard_ui::WrapTextToWidth(
-                kResponseRole, s_status.ai_response, width - kTextX * 2);
-            for (const std::string& line : lines) {
-                if (y + line_height > footer_top) {
-                    break;
-                }
-                keyboard_ui::DrawTypographyText(fb, display_service::RawWidth(),
-                                                display_service::RawHeight(), width, height,
-                                                kTextX, y, line, kResponseRole,
-                                                design::color::kBlack);
-                y += line_height;
-            }
-        }
-        y = height - 32;
-        DrawText(fb, 24, y, "BOOT: new recording", 1);
-        y += kLineHeight;
-        DrawText(fb, 24, y, "SELECT hold: back to menu", 1);
+        DrawText(fb, 24, footer_y, "BOOT: new recording", 1);
+        DrawText(fb, 24, footer_y + kLineHeight, "SELECT hold: back to menu", 1);
         break;
     }
 }
@@ -521,6 +641,8 @@ static void SwitchToScreen(Screen screen) {
         break;
     case Screen::kAiChat:
         s_status.ai_state = ai_chat_service::GetState();
+        s_status.ai_history = ai_chat_service::GetHistory();
+        s_status.ai_transcript = ai_chat_service::GetTranscriptText();
         s_status.ai_response = ai_chat_service::GetResponseText();
         s_connecting = false;
         s_connection_result = 0;
@@ -773,11 +895,23 @@ static void StatusTask(void*) {
             if (st != s_prev_ai_state) {
                 s_prev_ai_state = st;
                 s_status.ai_state = st;
+                s_status.ai_history = ai_chat_service::GetHistory();
+                s_status.ai_transcript = ai_chat_service::GetTranscriptText();
                 s_status.ai_response = ai_chat_service::GetResponseText();
                 if (st == ai_chat_service::State::kUploading ||
                     st == ai_chat_service::State::kWaitingResponse ||
                     st == ai_chat_service::State::kDisplaying) {
                     display_service::RequestPartialRefresh("ai chat state");
+                }
+            }
+            // The recognised speech arrives while the answer is still being generated,
+            // so repaint as soon as it shows up instead of waiting for the state change.
+            if (st == ai_chat_service::State::kWaitingResponse ||
+                st == ai_chat_service::State::kDisplaying) {
+                const std::string transcript = ai_chat_service::GetTranscriptText();
+                if (transcript != s_status.ai_transcript) {
+                    s_status.ai_transcript = transcript;
+                    display_service::RequestPartialRefresh("ai transcript");
                 }
             }
             // Upload progress: repaint on every 10% step so a slow link still shows life.
